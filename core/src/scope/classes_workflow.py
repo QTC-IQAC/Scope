@@ -395,6 +395,8 @@ class Job(object):
         set_continuation_computation(): Creates a retry or continuation run.
         check_requisites():             Evaluates job dependencies.
         register():                     Registers all computations.
+        compress():                     Archives the Job's computation files.
+        decompress():                   Restores the archived files.
     """
     def __init__(self, job_data: object, _workflow: object):        
         self.version          = __version__
@@ -646,6 +648,71 @@ class Job(object):
     def remove_output_lines(self):
         for comp in self.computations:
             comp.delete_lines()
+
+    #######################
+    ## Compression Logic ##
+    #######################
+    def _archive_path(self) -> str:
+        """Returns the archive path for this Job in its current directory."""
+        system = self._workflow._branch._system
+        return os.path.join(self.path, f'{system.name}_{self._workflow.name}_{self.name}.tar.gz')
+
+    def compress(self, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> str:
+        """Archives the Job's existing computation files and returns the archive path.
+
+        The manifest associates files with their Computation's keyword, step and
+        run number. Array scripts and logs are listed separately. With
+        remove_files=True, removes matching originals after verifying and writing
+        the archive. Computations and State results remain in memory.
+        Requires at least one file and raises FileExistsError if the archive or
+        manifest already exists, unless overwrite=True replaces both.
+        """
+        import re
+        from pathlib import Path
+        from scope.read_write import compress_files
+
+        archive = Path(self._archive_path()).absolute()
+        directory = archive.parent
+
+        # Collect known files for each attempt. A shared Job directory may contain other Jobs.
+        attempts = []
+        files = []
+        for comp in self.computations:
+            paths = {
+                'input': comp.inp_path,
+                'output': comp.out_path,
+                'partial_output': comp.out_path+'_part',
+                'submission': comp.sub_path,
+                'stdout': os.path.join(comp.path,comp.name+'.stdout'),
+                'stderr': os.path.join(comp.path,comp.name+'.stderr'),
+            }
+            members = {role: Path(path).absolute().relative_to(directory).as_posix() for role, path in paths.items() if os.path.isfile(path)}
+            attempts.append({'keyword': comp.keyword, 'step': int(comp.step), 'run_number': int(comp.run_number), 'files': members})
+            files.extend(members.values())
+
+        # Array scripts and logs use the Job's submission name. Array log names
+        # separate the array and element IDs with underscores in Slurm and dots in SGE.
+        prefix = f'{self._workflow._branch._system.name}_{self.source.name}_{self.name}'
+        array_names = re.compile(re.escape(prefix)+r'(?:\.array-[^/]+\.sub|_\d+_\d+\.std(?:out|err)|\.\d+\.\d+\.std(?:out|err))')
+        array_files = sorted(path.name for path in directory.iterdir() if array_names.fullmatch(path.name) and path.is_file())
+        files.extend(array_files)
+        metadata = {'job': self.name, 'workflow': self._workflow.name, 'computations': attempts, 'array_files': array_files}
+        return compress_files(archive, files, metadata=metadata, overwrite=overwrite, remove_files=remove_files, debug=debug)
+
+    def decompress(self, destination: str | os.PathLike[str] | None=None, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> list[str]:
+        """Restores Job files and returns the paths restored without registering results.
+
+        Uses the Job's current directory by default. An alternate destination
+        allows inspection without changing the Job's directory.
+        Leaves identical files in place. Raises FileExistsError for a different
+        destination file unless overwrite=True replaces it with the archived copy.
+        With remove_files=True, removes the archive and manifest after verifying
+        all files in the destination.
+        """
+        from scope.read_write import decompress_files
+
+        # Locate the archive in the Job's directory even when restoring elsewhere.
+        return decompress_files(self._archive_path(), destination=destination, overwrite=overwrite, remove_files=remove_files, debug=debug)
 
 ###############################
 ### Create Computations Set ###
