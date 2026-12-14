@@ -1675,7 +1675,12 @@ class Computation(object):
                 self.submit(environment, debug=debug)
 
 ###########################################
-    def register(self, debug: int=0) -> None:
+    def register(self, debug: int=0) -> bool:
+        """Registers results from the Computation's output and returns whether it succeeded.
+
+        At debug=1, reports registration and SCF failures. Higher levels
+        include details from the functions that read and store results.
+        """
         if debug > 0: print(f"COMP.REGISTER: Registering Computation with Job Name: {self._job.name}")
        
         ## Checks whether the output file exists:
@@ -1689,29 +1694,29 @@ class Computation(object):
             elif hasattr(self,"output_lines") and os.path.getmtime(self.out_path) > self.output_modtime: self.read_lines()
 
         ## 0-Creates Output, the object that will contain the parsing of data
-        self.create_output(debug=debug)
+        self.create_output(debug=max(debug-1,0))
 
         ## 1-Registration of General Attributes 
-        reg_general(self, debug=debug)     # Gives self.isfinished, self.elapsed_time and self.status. It always works
+        reg_general(self, debug=max(debug-1,0))     # Gives self.isfinished, self.elapsed_time and self.status. It always works
      
         if not self.isfinished or self.status == "aborted":
             ## Retry with reading lines
             self.delete_output()
             self.read_lines()
-            self.create_output(debug=debug)
-            reg_general(self, debug=debug)  
+            self.create_output(debug=max(debug-1,0))
+            reg_general(self, debug=max(debug-1,0))
 
         ## 2-Registration of Energy 
-        worked = reg_energy(self, debug=debug)      # Store evaluated energy on this attempt and its final State.
+        worked = reg_energy(self, debug=max(debug-1,0))      # Store evaluated energy on this attempt and its final State.
 
         ## 3-Registration of Optimization, Frequency and TD/TDA Tasks 
         opt_keywords = ['relax', 'vc-relax', 'opt', 'ts']
         if self.type in opt_keywords:
-            worked = reg_optimization(self, debug=debug)
+            worked = reg_optimization(self, debug=max(debug-1,0))
         elif self.type == 'freq': 
-            worked = reg_frequencies(self, witheigen=False, debug=debug)
+            worked = reg_frequencies(self, witheigen=False, debug=max(debug-1,0))
         elif self.type in ['td', 'tda']: 
-            worked = reg_excited_states(self, debug=debug)
+            worked = reg_excited_states(self, debug=max(debug-1,0))
 
         ## 4-Wraps Up
         if worked:
@@ -1722,8 +1727,9 @@ class Computation(object):
             self.delete_lines()   ## Output lines are deleted to save disk
             self.delete_output()  ## Output Object too, since it also stores output lines
         elif self.status == 'no_scf_convergence':
-            missing = "No complete optimization geometry" if self.type in opt_keywords else "No complete results"
-            print(f"COMP.REGISTER: {self.out_path} --> SCF did not converge. {missing} to register.")
+            if debug > 0:
+                missing = "No complete optimization geometry" if self.type in opt_keywords else "No complete results"
+                print(f"COMP.REGISTER: {self.out_path} --> SCF did not converge. {missing} to register.")
         else: 
             print(f"COMP.REGISTER: Registration didn't work for: {self.out_path}")
 

@@ -23,9 +23,10 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
         inp_paths (list): SCOPE task files, processed in order.
         global_env (str | object): Environment file or loaded Environment.
         handle_errors (bool): Archives failed outputs and allow same-run retries.
-        debug (int): At 1, prints a numbered trace, a summary for each findiff
-            Job, and a final recap. Higher levels include individual findiff
-            Computations and details from the parsers and queue checks.
+        debug (int): At 1, prints a numbered trace, a summary and unresolved
+            issues for each findiff Job, and a final recap. Higher levels
+            include individual findiff Computations and details from parser
+            and queue checks.
 
     Returns:
         str: Unresolved failures or exhausted recovery strategies.
@@ -160,6 +161,7 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
             if is_findiff and debug > 0:
                 initial_attempts = len(job.computations)
                 registered_before = {comp for comp in job.computations if comp.isregistered}
+            job_report = ''
             for comp_number, comp in enumerate(job.computations,1):
                 if comp_debug > 0:
                     keyword = f' -> Keyword: {comp.keyword!r}' if comp.keyword else ''
@@ -172,7 +174,8 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                         continue
                 message = process_computation(comp, inp_path, global_env, options, handle_errors=handle_errors, array_computations=array_computations, debug=comp_debug)
                 if comp_debug > 0 and message: print(f'    {message.rstrip()}')
-                report += message
+                job_report += message
+            report += job_report
 
             job.register(debug=max(debug-1,0))
             workflow.register(debug=max(debug-1,0))
@@ -183,7 +186,7 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                 registered = sum(comp.isregistered and comp not in registered_before for comp in job.computations)
                 retries    = len(job.computations)-initial_attempts
                 ready      = None if array_computations is None else len(array_computations)
-                print_findiff_summary(job, registered, retries, ready, active_findiff)
+                print_findiff_summary(job, registered, retries, ready, active_findiff, follow_up=job_report if comp_debug == 0 else '')
             if array_computations:
                 message = submit_findiff_arrays(job, array_computations, global_env, options, active_jobs, debug=debug)
                 if debug > 0 and message: print(f'    {message.rstrip()}')
@@ -239,8 +242,8 @@ def print_run_recap(system_name: str, task_count: int, jobs: set, report: str, *
     if saved_to: print(f'    Saved to {saved_to}')
 
 ######
-def print_findiff_summary(job: object, registered: int, retries: int, ready: int | None, active: int) -> None:
-    """Summarizes finite-difference progress for one pass through the Job."""
+def print_findiff_summary(job: object, registered: int, retries: int, ready: int | None, active: int, follow_up: str='') -> None:
+    """Summarizes finite-difference progress and any points that require attention."""
     workflow = job._workflow
     branch   = workflow._branch
     expected = 6*len(job.source.labels)+1
@@ -250,6 +253,9 @@ def print_findiff_summary(job: object, registered: int, retries: int, ready: int
     if ready is None: print('    Submission is disabled for this pass.')
     else:             print(f'    Ready to submit: {ready:,}. Queued or running: {active:,}.')
     if job.isfinished and job.isgood: print(f'    VNMs available on State {job.fstate!r}.')
+    if follow_up:
+        print('    Points requiring attention:')
+        for line in follow_up.splitlines(): print(f'      {line}')
 
 ######
 def print_findiff_capacity(environment: object, active_jobs: int, active_cores: int, deferred: int) -> None:
@@ -367,7 +373,7 @@ def process_computation(comp: object, inp_path: str, environment: object, option
     worked = True
     if not was_registered:
         if debug > 0: print('RUN_TASK, step 4: Registering output.')
-        worked = comp.register(debug=max(debug-1,0))
+        worked = comp.register(debug=debug)
         system.should_save = True
     if debug > 0 and worked:
         action = 'RUN_TASK, step 4: Using previously registered' if was_registered else '    Registered'
