@@ -14,6 +14,8 @@ from scope.read_write import load_binary
 from scope.run_task import verify_files, verify_paths, verify_status
 from scope.submission import get_active_jobs, submit_job_array
 
+COMPUTATION_PROGRESS_THRESHOLD = 100
+
 ########
 def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle_errors: bool=False, debug: int=0) -> str:
     """Processes tasks for a given System
@@ -23,10 +25,9 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
         inp_paths (list): SCOPE task files, processed in order.
         global_env (str | object): Environment file or loaded Environment.
         handle_errors (bool): Archives failed outputs and allow same-run retries.
-        debug (int): At 1, prints a numbered trace, a summary and unresolved
-            issues for each findiff Job, and a final recap. Higher levels
-            include individual findiff Computations and details from parser
-            and queue checks.
+        debug (int): At 1, prints a numbered trace, a summary for each findiff
+            Job, and a final recap. Higher levels include individual findiff
+            Computations and details from parser and queue checks.
 
     Returns:
         str: Unresolved failures or exhausted recovery strategies.
@@ -155,13 +156,19 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                 active_names = {active_jobs[job_id][1] for job_id in active_ids if job_id.isdigit()}
                 array_computations = []
 
-            # 3) Processes each Computation, including continuations appended during this invocation.
+            if is_findiff and debug > 0:
+                expected_points = 6*len(job.source.labels)+1
+                if expected_points >= COMPUTATION_PROGRESS_THRESHOLD:
+                    print(f'    Preparing {expected_points:,} finite-difference points. This may take a while.', flush=True)
             report += job.set_computations_from_setup(qc_data, debug=debug) or ''
             if debug > 0 and not job.computations: print('    No computations to process for this Job.')
+
+            # 3) Processes each Computation, including continuations appended during this invocation.
+            show_progress = debug > 0 and len(job.computations) >= COMPUTATION_PROGRESS_THRESHOLD
+            if show_progress: print(f'RUN_TASK, step 3: Checking {len(job.computations):,} computation attempts. This may take a while.', flush=True)
             if is_findiff and debug > 0:
                 initial_attempts = len(job.computations)
                 registered_before = {comp for comp in job.computations if comp.isregistered}
-            job_report = ''
             for comp_number, comp in enumerate(job.computations,1):
                 if comp_debug > 0:
                     keyword = f' -> Keyword: {comp.keyword!r}' if comp.keyword else ''
@@ -173,10 +180,11 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                         if comp_debug > 0: print('    Already queued or running. Waiting for output.')
                         continue
                 message = process_computation(comp, inp_path, global_env, options, handle_errors=handle_errors, array_computations=array_computations, debug=comp_debug)
-                if comp_debug > 0 and message: print(f'    {message.rstrip()}')
-                job_report += message
-            report += job_report
+                # Batch drivers can print finite-difference follow-up with the final report.
+                if comp_debug > 0 and message and not is_findiff: print(f'    {message.rstrip()}')
+                report += message
 
+            if show_progress: print('    Checking Job completion and registering available results. This may take a while.', flush=True)
             job.register(debug=max(debug-1,0))
             workflow.register(debug=max(debug-1,0))
             if debug > 0: jobs_evaluated.add(job)
@@ -186,12 +194,11 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                 registered = sum(comp.isregistered and comp not in registered_before for comp in job.computations)
                 retries    = len(job.computations)-initial_attempts
                 ready      = None if array_computations is None else len(array_computations)
-                print_findiff_summary(job, registered, retries, ready, active_findiff, follow_up=job_report if comp_debug == 0 else '')
+                print_findiff_summary(job, registered, retries, ready, active_findiff)
             if array_computations:
-                message = submit_findiff_arrays(job, array_computations, global_env, options, active_jobs, debug=debug)
-                if debug > 0 and message: print(f'    {message.rstrip()}')
-                report += message
+                report += submit_findiff_arrays(job, array_computations, global_env, options, active_jobs, debug=debug)
             elif is_findiff and job.isgood and job.isfinished and active_findiff == 0:
+                if show_progress: print(f'    Archiving files for {len(job.computations):,} computation attempts. This may take a while.', flush=True)
                 try:
                     job.store_computations(debug=debug)
                 except (OSError, ValueError) as exc:
@@ -242,8 +249,8 @@ def print_run_recap(system_name: str, task_count: int, jobs: set, report: str, *
     if saved_to: print(f'    Saved to {saved_to}')
 
 ######
-def print_findiff_summary(job: object, registered: int, retries: int, ready: int | None, active: int, follow_up: str='') -> None:
-    """Summarizes finite-difference progress and any points that require attention."""
+def print_findiff_summary(job: object, registered: int, retries: int, ready: int | None, active: int) -> None:
+    """Summarizes finite-difference progress for one pass through the Job."""
     workflow = job._workflow
     branch   = workflow._branch
     expected = 6*len(job.source.labels)+1
@@ -253,9 +260,6 @@ def print_findiff_summary(job: object, registered: int, retries: int, ready: int
     if ready is None: print('    Submission is disabled for this pass.')
     else:             print(f'    Ready to submit: {ready:,}. Queued or running: {active:,}.')
     if job.isfinished and job.isgood: print(f'    VNMs available on State {job.fstate!r}.')
-    if follow_up:
-        print('    Points requiring attention:')
-        for line in follow_up.splitlines(): print(f'      {line}')
 
 ######
 def print_findiff_capacity(environment: object, active_jobs: int, active_cores: int, deferred: int) -> None:
@@ -295,6 +299,8 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
     if debug > 0: print_findiff_capacity(environment, len(active_jobs), active_cores, len(computations)-max(count,0))
     if count <= 0: return ''
 
+    if debug > 0 and count >= COMPUTATION_PROGRESS_THRESHOLD:
+        print(f'    Preparing {count:,} input files for job arrays. This may take a while.', flush=True)
     system = job._workflow._branch._system
     job_name = f'{system.name}_{job.source.name}_{job.name}'
     id_separator = '.' if environment.scheduler == 'sge' else '_'

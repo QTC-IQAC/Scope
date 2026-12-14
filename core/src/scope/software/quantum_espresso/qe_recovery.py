@@ -65,9 +65,10 @@ def recover_qe_scf(comp: object, recovery: str='standard', debug: int=0) -> tupl
     'standard' adjusts mixing according to the last SCF cycle. 'solver_and_mixing'
     tries up to six recoveries and can extend a slowly converging SCF to 500
     iterations. 'random_mixing' varies beta. 'random_all' varies the solver,
-    mixing mode, beta and history. Both allow five attempts. For relax and
-    vc-relax, 'adaptive_mixing' tries two betas at each of three starting
-    thresholds and extends slowly converging SCFs.
+    mixing mode, beta and history. Both allow five attempts. 'adaptive_mixing'
+    extends slowly converging SCFs and tries up to six betas. It changes the
+    starting convergence threshold during relax and vc-relax and keeps the
+    specified threshold for standalone SCFs.
     Every SCF recovery requests high verbosity for diagnosing convergence.
 
     Parameters:
@@ -381,15 +382,16 @@ def _recover_scf_random_mixing(comp: object, attempt_number: int, runs: list) ->
 
 ######
 def _recover_scf_adaptive_mixing(comp: object, runs: list, debug: int=0) -> tuple[object | None,str]:
-    """Extends a promising SCF or tries a fresh beta and threshold pair for a QE relaxation.
+    """Extends a promising QE SCF or tries a new mixing beta.
 
-    Draws up to two betas per threshold pair, separated from tried values
-    by at least 0.10. Each draw starts with 100 iterations. Same-beta
-    extensions raise that limit to at most 500. Returns None and a message
-    when the strategy is exhausted or the Computation is unsuitable.
+    Draws up to six betas, separated from tried values by at least 0.10.
+    Each draw starts with 100 iterations. Same-beta extensions raise that
+    limit to at most 500. For relax and vc-relax, tries two betas per
+    starting threshold and adjusts BFGS tightening. Fixed-geometry SCFs
+    keep their convergence threshold. Returns None and a message when
+    no further trials are available.
     """
-    if comp.type not in ['relax','vc-relax']:
-        return None, f"{comp.out_path} --> 'adaptive_mixing' requires a QE relax or vc-relax calculation.\n"
+    adjust_threshold = comp.type in ['relax','vc-relax']
 
     # Gives a steadily improving SCF more iterations with its current settings.
     if not hasattr(comp,'output'): comp.create_output(debug=max(debug-1,0))
@@ -408,13 +410,13 @@ def _recover_scf_adaptive_mixing(comp: object, runs: list, debug: int=0) -> tupl
     runs           = sorted(runs,key=lambda run: run.run_number)
     for previous, retry in zip(runs,runs[1:]):
         if getattr(retry,'origin',None) == origin and retry.qc_data.mix_beta != previous.qc_data.mix_beta:
-            # Earlier chains used one draw per threshold. Resume at the threshold they reached.
-            if retry.qc_data.elec_conv == 1e-7:   attempt_number = max(attempt_number,3)
-            elif retry.qc_data.elec_conv == 1e-6: attempt_number = max(attempt_number,5)
+            if adjust_threshold:
+                # Earlier relaxations used one draw per threshold. Resume at the threshold they reached.
+                if retry.qc_data.elec_conv == 1e-7:   attempt_number = max(attempt_number,3)
+                elif retry.qc_data.elec_conv == 1e-6: attempt_number = max(attempt_number,5)
             attempt_number += 1
 
-    # Sets the allowed beta range and thresholds for each draw.
-    # Each new beta starts at 100 iterations and can reach a threshold of 1e-10 Ry during BFGS.
+    # Sets the allowed beta range and, for relaxations, the starting threshold and BFGS tightening.
     if attempt_number == 1:
         beta_range = (0.40,0.80)
         elec_conv  = 1e-8
@@ -457,9 +459,11 @@ def _recover_scf_adaptive_mixing(comp: object, runs: list, debug: int=0) -> tupl
         if round(beta-spaced_betas[-1],2) >= beta_separation: spaced_betas.append(beta)
     qc_data._mod_attr('mix_beta',choice(spaced_betas))
     qc_data._mod_attr('elec_maxstep',100)
-    qc_data._mod_attr('elec_conv',elec_conv)
-    qc_data._mod_attr('upscale',upscale)
-    if debug > 0: print(f'RECOVER_QE_SCF: Beta trial {attempt_number}/6 sets elec_conv={elec_conv:g} Ry and upscale={upscale}.')
+    if adjust_threshold:
+        qc_data._mod_attr('elec_conv',elec_conv)
+        qc_data._mod_attr('upscale',upscale)
+        if debug > 0: print(f'RECOVER_QE_SCF: Beta trial {attempt_number}/6 sets elec_conv={elec_conv:g} Ry and upscale={upscale}.')
+    elif debug > 0: print(f'RECOVER_QE_SCF: Beta trial {attempt_number}/6 keeps elec_conv={qc_data.elec_conv:g} Ry.')
     return qc_data, ''
 
 ######
