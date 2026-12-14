@@ -153,11 +153,12 @@ def reg_energy(comp: object, debug: int=0):
     if not exists: fstate = comp.source.add_state(comp.qc_data.fstate, debug=debug)
     if coord is not None: fstate.set_geometry(labels, coord, debug=max(debug-1,0))
     if cell is not None:  fstate.set_cell(cell)
+    announce = debug > 0 or getattr(getattr(comp,'_job',None),'job_setup',None) != 'findiff'
     if energy is not None:
-        print(f"REG_ENERGY: Setting energy on fstate={fstate.name}")
+        if announce: print(f"REG_ENERGY: Setting energy on fstate={fstate.name}")
         fstate.set_energy(energy, 'au')
     if forces is not None:
-        print(f"REG_ENERGY: Setting forces on fstate={fstate.name}")
+        if announce: print(f"REG_ENERGY: Setting forces on fstate={fstate.name}")
         fstate.set_forces(forces)
     fstate.add_computation(comp)
     return True

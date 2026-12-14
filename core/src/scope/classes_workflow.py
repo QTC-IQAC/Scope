@@ -384,6 +384,7 @@ class Job(object):
         type (str):                     Job type.
         hierarchy (int):                Execution order within the workflow.
         computations (list):            Computations created for the job.
+        is_stored (bool):               Whether to skip computation setup and re-registration while the Job is stored.
         isregistered (bool):            Whether the Job's aggregate status has been evaluated.
         requisites (list):              Jobs that must finish first.
         constrains (list):              Jobs that block this job.
@@ -397,6 +398,8 @@ class Job(object):
         register():                     Registers all computations.
         compress():                     Archives the Job's computation files.
         decompress():                   Restores the archived files.
+        store_computations():           Archives the files and releases the Computation objects.
+        remove_stored_files():          Removes loose copies after the stored Job has been saved.
     """
     def __init__(self, job_data: object, _workflow: object):        
         self.version          = __version__
@@ -406,6 +409,7 @@ class Job(object):
         self.path             = _workflow.path
         self.job_data         = job_data    
         self.computations     = []
+        self.is_stored        = False
         self.isregistered     = False
         self.isgood           = False
         self.isfinished       = False
@@ -428,10 +432,12 @@ class Job(object):
         
     @property
     def elapsed_time(self):
+        if getattr(self,'is_stored',False) and hasattr(self,'_stored_elapsed_time'): return self._stored_elapsed_time
         return np.sum([comp.elapsed_time if hasattr(comp, "elapsed_time") else 0.0 for comp in self.computations])
 
     @property
     def ncomputations(self):
+        if getattr(self,'is_stored',False) and hasattr(self,'_stored_ncomputations'): return self._stored_ncomputations
         return len(self.computations)
 
     def get_wf_path(self, keyword: str='', debug: int=0) -> str | None:
@@ -657,22 +663,12 @@ class Job(object):
         system = self._workflow._branch._system
         return os.path.join(self.path, f'{system.name}_{self._workflow.name}_{self.name}.tar.gz')
 
-    def compress(self, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> str:
-        """Archives the Job's existing computation files and returns the archive path.
-
-        The manifest associates files with their Computation's keyword, step and
-        run number. Array scripts and logs are listed separately. With
-        remove_files=True, removes matching originals after verifying and writing
-        the archive. Computations and State results remain in memory.
-        Requires at least one file and raises FileExistsError if the archive or
-        manifest already exists, unless overwrite=True replaces both.
-        """
+    def _archive_contents(self) -> tuple[list, dict]:
+        """Collects the Job's existing files and their associations with attempts."""
         import re
         from pathlib import Path
-        from scope.read_write import compress_files
 
-        archive = Path(self._archive_path()).absolute()
-        directory = archive.parent
+        directory = Path(self.path).absolute()
 
         # Collect known files for each attempt. A shared Job directory may contain other Jobs.
         attempts = []
@@ -697,7 +693,22 @@ class Job(object):
         array_files = sorted(path.name for path in directory.iterdir() if array_names.fullmatch(path.name) and path.is_file())
         files.extend(array_files)
         metadata = {'job': self.name, 'workflow': self._workflow.name, 'computations': attempts, 'array_files': array_files}
-        return compress_files(archive, files, metadata=metadata, overwrite=overwrite, remove_files=remove_files, debug=debug)
+        return files, metadata
+
+    def compress(self, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> str:
+        """Archives the Job's existing computation files and returns the archive path.
+
+        The manifest associates files with their Computation's keyword, step and
+        run number. Array scripts and logs are listed separately. With
+        remove_files=True, removes matching originals after verifying and writing
+        the archive. Computations and State results remain in memory.
+        Requires at least one file and raises FileExistsError if the archive or
+        manifest already exists, unless overwrite=True replaces both.
+        """
+        from scope.read_write import compress_files
+
+        files, metadata = self._archive_contents()
+        return compress_files(self._archive_path(), files, metadata=metadata, overwrite=overwrite, remove_files=remove_files, debug=debug)
 
     def decompress(self, destination: str | os.PathLike[str] | None=None, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> list[str]:
         """Restores Job files and returns the paths restored without registering results.
@@ -714,11 +725,69 @@ class Job(object):
         # Locate the archive in the Job's directory even when restoring elsewhere.
         return decompress_files(self._archive_path(), destination=destination, overwrite=overwrite, remove_files=remove_files, debug=debug)
 
+    def store_computations(self, debug: int=0) -> str:
+        """Archives a finished Job and releases its Computations from the System.
+
+        Creates an archive or verifies the existing one before detaching the
+        Computations from the Job and its States. Keeps the registered results,
+        status, attempt count and elapsed time. Returns the archive path and
+        marks the System for saving. Loose files can be removed after saving.
+        """
+        from pathlib import Path
+        from scope.read_write import compress_files, verify_file_archive
+
+        archive = Path(self._archive_path()).absolute()
+        if getattr(self,'is_stored',False):
+            verify_file_archive(archive, debug=debug)
+            return str(archive)
+        if not (self.isregistered and self.isfinished and self.computations):
+            raise ValueError(f'Job {self.name!r} must be registered and finished before storing its Computations')
+
+        files, metadata = self._archive_contents()
+        required = {Path(path).absolute().relative_to(archive.parent).as_posix() for comp in self.computations if not comp.has_update for path in (comp.inp_path, comp.out_path)}
+        manifest = archive.with_suffix('').with_suffix('.json')
+        if os.path.lexists(archive) or os.path.lexists(manifest):
+            verify_file_archive(archive, required_files=required.union(files), debug=debug)
+        else:
+            missing = required-set(files)
+            if missing: raise ValueError(f'Cannot store {self.name!r}. Missing computation file {min(missing)!r}')
+            compress_files(archive, files, metadata=metadata, debug=debug)
+
+        # State links can keep the Computations reachable even after the Job list is cleared.
+        computations = set(self.computations)
+        states = {id(state): state for state in getattr(self.source,'states',[])}
+        for comp in computations:
+            states.update((id(state), state) for state in getattr(comp,'states',[]))
+        for state in states.values():
+            if hasattr(state,'computations'): state.computations[:] = [comp for comp in state.computations if comp not in computations]
+        for comp in computations:
+            if hasattr(comp,'states'): comp.states.clear()
+
+        self._stored_elapsed_time  = self.elapsed_time
+        self._stored_ncomputations  = len(self.computations)
+        self.computations.clear()
+        self.__dict__.pop('_findiff_signature',None)
+        self.is_stored = True
+        self._workflow._branch._system.should_save = True
+        if debug > 0: print(f'JOB.STORE_COMPUTATIONS: Stored {self.ncomputations} Computations in {archive}')
+        return str(archive)
+
+    def remove_stored_files(self, debug: int=0) -> None:
+        """Removes matching loose files after a stored Job has been saved."""
+        from scope.read_write import verify_file_archive
+
+        if not getattr(self,'is_stored',False) or self._workflow._branch._system.should_save:
+            raise ValueError(f'Save Job {self.name!r} as stored before removing its loose files')
+        verify_file_archive(self._archive_path(), remove_files=True, debug=debug)
+
 ###############################
 ### Create Computations Set ###
 ###############################
     def set_computations_from_setup(self, qc_data: object, debug: int=0):
-        """Creates computations required by the Job setup without duplicating existing ones."""
+        """Creates computations required by the Job setup while skipping stored Jobs."""
+
+        # A stored Job may have no live Computations or loose input and output files.
+        if getattr(self,'is_stored',False): return ''
 
         #####################
         ## 1- Setup for regular computations: "1 job => 1 computation"
@@ -1078,10 +1147,16 @@ class Job(object):
     def register(self, debug: int=0):
         """Registers available Computation outputs and evaluates Job completion and convergence.
 
-        Sets isregistered once the Job's status has been evaluated. An empty Job
-        then has isregistered=True, isgood=False and isfinished=False. A change
-        in status marks the System for saving and the parent Workflow for reevaluation.
+        For stored Jobs, uses the isregistered, isfinished and isgood values
+        already recorded on the Job. For other Jobs, sets isregistered once
+        evaluated. An empty Job then has isgood=False and isfinished=False.
+        A change in the flags marks the System for saving and the parent Workflow
+        for reevaluation.
         """
+
+        # Requisite checks can use the recorded flags without reading outputs again.
+        if getattr(self,'is_stored',False): return
+
         previous_status = (self.isregistered, self.isgood, self.isfinished, getattr(self,'isconverged',None))
         if debug > 1: print("JOB.REGISTER: Registering Job:", self.name)
 
@@ -1152,7 +1227,7 @@ class Job(object):
         to_print += f' Job requisites        = {self.requisites}\n'
         to_print += f' Job constrains        = {self.constrains}\n'
         to_print += f' Job setup             = {self.job_setup}\n'
-        to_print += f' Num Computations      = {len(self.computations)}\n'
+        to_print += f' Num Computations      = {self.ncomputations}\n'
         if self.job_setup == "rep_opt": to_print += f' Num Steps             = {self.get_max_step()}\n'
         to_print += '----------------------------------------------------\n'
         to_print += f' self.isregistered (Temp) = {self.isregistered}\n'

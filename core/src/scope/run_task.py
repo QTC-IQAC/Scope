@@ -130,6 +130,9 @@ def run_task(sys_path: str, inp_paths: list, global_env: str | object, handle_er
             print(f"RUN_TASK, step 2.1: Evaluating JOB with name={job_data.job}")
             exists, this_job = this_workflow.find_job(job_data=job_data, debug=debug)
             if not exists: this_job = this_workflow.add_job(job_data); sys.should_save = True
+            if getattr(this_job,'is_stored',False):
+                if debug > 0: print(f'RUN_TASK, step 2.2: {this_job.name!r} is stored. Skipping setup (isregistered={this_job.isregistered}, isfinished={this_job.isfinished}, isgood={this_job.isgood}).')
+                continue
 
             print(f"RUN_TASK, step 2.2: Checking its job_data")
             ## 2.2 If job exists, it checks for input changes (also in qc_data for the computations)

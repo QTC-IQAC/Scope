@@ -4,7 +4,7 @@ import pickle
 import shutil
 import json
 from ast          import literal_eval
-from typing       import Any, Callable, List, Optional, Type
+from typing       import Any, Callable, Iterable, List, Optional, Type
 from platformdirs import user_config_dir
 
 try:
@@ -180,225 +180,325 @@ def load_environment(name: str):
 ##############
 ## Archives ##
 ##############
-def _archive_member_path(directory, name: str):
-    """Maps a relative archive name to a path inside a resolved directory.
-
-    Raises ValueError for invalid names or paths that traverse symbolic links.
-    The returned path may refer to a file that has yet to be restored.
-    """
-    from pathlib import PurePosixPath
-
-    # Archive names use forward slashes on every platform and stay relative to the root.
-    relative = PurePosixPath(name)
-    if not relative.parts or relative.is_absolute() or '..' in relative.parts or relative.as_posix() != name or '\\' in name or ':' in name:
-        raise ValueError(f'Invalid archive member path: {name!r}')
-    path = directory.joinpath(*relative.parts)
-    # A relative name can still reach a different location through a symlink.
-    if path.resolve() != path:
-        raise ValueError(f'Archive member path traverses a symbolic link: {path}')
-    return path
-
-def _read_archive_members(archive: os.PathLike[str], files: dict, staging_paths: dict | None=None) -> None:
-    """Checks the archive against the manifest and optionally stages files for restoration.
-
-    Each manifest entry must occur exactly once with the recorded size and
-    SHA-256 digest. staging_paths maps the members to restore to temporary paths.
-    """
-    import hashlib
-    import tarfile
-
-    # Consume each manifest entry once to catch duplicate, extra and missing members.
-    remaining = set(files)
-    with tarfile.open(archive, 'r:gz') as tar:
-        for member in tar:
-            name = member.name
-            if name not in remaining or not member.isfile() or member.size != files[name]['size']:
-                raise ValueError(f'Unexpected file or size in {archive}: {name!r}')
-            path = staging_paths.get(name) if staging_paths is not None else None
-            # Check every member, writing a temporary copy only for files being restored.
-            with tar.extractfile(member) as content:
-                if path is None:
-                    digest = hashlib.file_digest(content, 'sha256').hexdigest()
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with path.open('w+b') as staged:
-                        shutil.copyfileobj(content, staged)
-                        staged.seek(0)
-                        digest = hashlib.file_digest(staged, 'sha256').hexdigest()
-                    path.chmod(member.mode & 0o777)
-                    os.utime(path, (member.mtime, member.mtime))
-            if digest != files[name]['sha256']:
-                raise ValueError(f'Checksum mismatch in {archive}: {name!r}')
-            remaining.remove(name)
-    if remaining:
-        raise ValueError(f'Missing archive member in {archive}: {min(remaining)!r}')
-
-def _remove_archived_files(directory, files: dict, debug: int=0) -> None:
-    """Removes files whose current contents match a verified archive manifest."""
-    import hashlib
-
-    removed = 0
-    for name, record in files.items():
-        try:
-            path = _archive_member_path(directory, name)
-            if not path.exists(): continue
-            if path.is_file():
-                # Check that the source still matches the archive and has stayed in place while hashing.
-                with path.open('rb') as content:
-                    before = os.fstat(content.fileno())
-                    matches = before.st_size == record['size'] and hashlib.file_digest(content, 'sha256').hexdigest() == record['sha256']
-                current = path.lstat()
-                if matches and os.path.samestat(before, current) and (before.st_mtime_ns, before.st_ctime_ns) == (current.st_mtime_ns, current.st_ctime_ns):
-                    path.unlink()
-                    removed += 1
-                    continue
-        except FileNotFoundError:
-            continue
-        except ValueError:
-            # The path now traverses a symbolic link.
-            pass
-        print(f'COMPRESS_FILES: Kept {directory/name} because it differs from the archived file')
-    if debug > 0: print(f'COMPRESS_FILES: Removed {removed} archived files')
-
 def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], metadata: dict | None=None, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> str:
-    """Creates a verified .tar.gz and a .json manifest beside the original files.
+    """
+    Creates a verified .tar.gz archive and a matching JSON manifest.
 
-    Filenames are relative to the archive's parent directory. The manifest
-    records each file's size and SHA-256 digest, plus optional caller metadata.
-    Returns the archive path. With overwrite=True, the verified archive and
-    manifest replace any previous copies. With remove_files=True, originals
-    that still match the archive are removed after the pair is in place.
+    Parameters:
+        archive_path (str | PathLike): Path to the .tar.gz file.
+        filenames (list[str]): Files to include, relative to the archive directory.
+        metadata (dict | None): Additional data to include in the manifest.
+        overwrite (bool): Replaces an existing archive and manifest when True.
+        remove_files (bool): Removes matching loose files after the archive and manifest are in place.
+        debug (int): Verbosity level.
+
+    Returns:
+        str: Absolute path to the archive.
     """
     import hashlib
     import tarfile
-    from pathlib import Path
+    from pathlib  import Path
     from tempfile import TemporaryDirectory
 
-    archive = Path(archive_path).absolute()
-    manifest = archive.with_suffix('').with_suffix('.json')
-    if not isinstance(remove_files, bool): raise TypeError('remove_files must be True or False')
-    if not archive.name.endswith('.tar.gz') or not filenames:
-        raise ValueError('Expected a .tar.gz path and at least one file to compress')
-    if not overwrite and (os.path.lexists(archive) or os.path.lexists(manifest)):
-        raise FileExistsError(f'Archive or manifest already exists for {archive}')
+    archive_path  = Path(archive_path).absolute()
+    manifest_path = archive_path.with_suffix("").with_suffix(".json")
+    if not isinstance(remove_files, bool): raise TypeError("remove_files must be True or False")
+    if not archive_path.name.endswith(".tar.gz") or not filenames:
+        raise ValueError("Expected a .tar.gz path and at least one file to compress")
+    if not overwrite and (os.path.lexists(archive_path) or os.path.lexists(manifest_path)):
+        raise FileExistsError(f"Archive or manifest already exists for {archive_path}")
 
     # Build and check the archive in a temporary directory on the same filesystem.
-    files = {}
-    directory = archive.parent.resolve()
+    file_records = {}
+    directory = archive_path.parent.resolve()
     with TemporaryDirectory(dir=directory) as tmp:
-        staged_archive  = Path(tmp)/archive.name
-        staged_manifest = Path(tmp)/manifest.name
-        with tarfile.open(staged_archive, 'w:gz', compresslevel=6, dereference=True) as tar:
+        staged_archive  = Path(tmp) / archive_path.name
+        staged_manifest = Path(tmp) / manifest_path.name
+        with tarfile.open(staged_archive, "w:gz", compresslevel=6, dereference=True) as tar:
             for name in sorted(set(filenames)):
                 path = _archive_member_path(directory, name)
-                if path in (directory/archive.name, directory/manifest.name):
-                    raise ValueError(f'Cannot add the archive or its manifest to itself: {path}')
-                if not path.is_file(): raise FileNotFoundError(f'Expected a regular file: {path}')
-                with path.open('rb') as content:
+                if path in (directory / archive_path.name, directory / manifest_path.name):
+                    raise ValueError(f"Cannot add the archive or its manifest to itself: {path}")
+                if not path.is_file(): raise FileNotFoundError(f"Expected a regular file: {path}")
+                with path.open("rb") as content:
                     member = tar.gettarinfo(fileobj=content, arcname=name)
-                    # Record the source checksum, then rewind so tar reads the whole file.
-                    digest = hashlib.file_digest(content, 'sha256').hexdigest()
+                    digest = hashlib.file_digest(content, "sha256").hexdigest()
                     content.seek(0)
                     tar.addfile(member, content)
-                files[name] = {'size': member.size, 'sha256': digest}
-        _read_archive_members(staged_archive, files)
-        save_json({'files': files, 'metadata': metadata or {}}, staged_manifest)
-        # Serialize publication of the two files and retain the previous archive
-        # until both replacements succeed. Hard links keep the default no-overwrite behavior.
-        lock = archive.with_name(archive.name+'.lock')
-        lock.mkdir()
+                file_records[name] = {"size": member.size, "sha256": digest}
+        _check_archive_members(staged_archive, file_records)
+        save_json({"files": file_records, "metadata": metadata or {}}, staged_manifest)
+
+        # Keep the previous archive available for rollback while installing the pair.
+        lock_path = archive_path.with_name(archive_path.name + ".lock")
+        lock_path.mkdir()
         try:
-            previous_archive = Path(tmp)/'previous-archive'
-            if overwrite and os.path.lexists(archive): os.link(archive, previous_archive, follow_symlinks=False)
+            previous_archive = Path(tmp) / "previous-archive"
+            if overwrite and os.path.lexists(archive_path): os.link(archive_path, previous_archive, follow_symlinks=False)
             install = os.replace if overwrite else os.link
-            install(staged_archive, archive)
+            install(staged_archive, archive_path)
             try:
-                install(staged_manifest, manifest)
+                install(staged_manifest, manifest_path)
             except OSError:
-                if os.path.lexists(previous_archive): os.replace(previous_archive, archive)
-                else:                                archive.unlink()
+                if os.path.lexists(previous_archive): os.replace(previous_archive, archive_path)
+                else:                                archive_path.unlink()
                 raise
-            if remove_files: _remove_archived_files(directory, files, debug=debug)
+            if remove_files: _remove_loose_files(directory, file_records, debug=debug)
         finally:
-            lock.rmdir()
+            lock_path.rmdir()
 
-    if debug > 0: print(f'COMPRESS_FILES: Archived {len(files)} files in {archive}')
-    return str(archive)
+    if debug > 0: print(f"COMPRESS_FILES: Archived {len(file_records)} files in {archive_path}")
+    return str(archive_path)
 
-def _matches_archived_file(path, record: dict) -> bool:
-    """Returns whether a file matches the size and SHA-256 recorded in the manifest."""
-    import hashlib
-
-    if not path.is_file() or path.stat().st_size != record['size']: return False
-    with path.open('rb') as content:
-        return hashlib.file_digest(content, 'sha256').hexdigest() == record['sha256']
-
+######
 def decompress_files(archive_path: str | os.PathLike[str], destination: str | os.PathLike[str] | None=None, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> list[str]:
-    """Verifies an archive against its manifest and restores files from it.
-
-    Uses the archive's parent directory unless a destination is specified.
-    Identical files remain in place. Different regular files raise FileExistsError
-    unless overwrite=True. With remove_files=True, removes the archive and
-    manifest after checking all destination files. Returns the paths of files
-    restored or replaced.
     """
-    from pathlib import Path
+    Restores files from a verified archive to their destination paths.
+
+    Parameters:
+        archive_path (str | PathLike): Path to the .tar.gz file.
+        destination (str | PathLike | None): Directory for restored files. Defaults to the archive directory.
+        overwrite (bool): Replaces different regular files when True. Otherwise raises FileExistsError on a conflict.
+        remove_files (bool): Removes the archive and manifest after checking all restored files when True.
+        debug (int): Verbosity level.
+
+    Returns:
+        list[str]: Paths of files restored or replaced. Identical files are skipped.
+    """
+    from pathlib  import Path
     from tempfile import TemporaryDirectory
 
-    if not isinstance(remove_files, bool): raise TypeError('remove_files must be True or False')
-    archive = Path(archive_path).absolute()
-    manifest = archive.with_suffix('').with_suffix('.json')
-    archive_directory = archive.parent.resolve()
-    directory = Path(destination).resolve() if destination is not None else archive_directory
+    if not isinstance(remove_files, bool): raise TypeError("remove_files must be True or False")
+    archive_path          = Path(archive_path).absolute()
+    manifest_path         = archive_path.with_suffix("").with_suffix(".json")
+    archive_directory     = archive_path.parent.resolve()
+    destination_directory = Path(destination).resolve() if destination is not None else archive_directory
 
     # Use the same lock as compress_files() so cleanup applies to the pair read here.
-    lock = archive.with_name(archive.name+'.lock')
-    if remove_files: lock.mkdir()
+    lock_path = archive_path.with_name(archive_path.name + ".lock")
+    if remove_files: lock_path.mkdir()
     try:
-        files = load_json(manifest)['files']
+        file_records = load_json(manifest_path)["files"]
 
         # Check all destination paths for conflicts before restoring any files.
         to_restore = {}
-        for name, record in files.items():
-            path = _archive_member_path(directory, name)
-            if path in (archive_directory/archive.name, archive_directory/manifest.name):
-                raise ValueError(f'Cannot restore a file over the archive or its manifest: {path}')
+        for name, record in file_records.items():
+            path = _archive_member_path(destination_directory, name)
+            if path in (archive_directory / archive_path.name, archive_directory / manifest_path.name):
+                raise ValueError(f"Cannot restore a file over the archive or its manifest: {path}")
             if path.exists():
-                if not path.is_file(): raise FileExistsError(f'Archive destination is not a regular file: {path}')
+                if not path.is_file(): raise FileExistsError(f"Archive destination is not a regular file: {path}")
                 if _matches_archived_file(path, record): continue
-                if not overwrite: raise FileExistsError(f'Archive would overwrite a different file: {path}')
+                if not overwrite: raise FileExistsError(f"Archive would overwrite a different file: {path}")
             to_restore[name] = path
 
-        # Verify the whole archive before putting the staged files in their final locations.
-        directory.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=directory) as tmp:
-            staging_paths = {name: Path(tmp)/name for name in to_restore}
-            _read_archive_members(archive, files, staging_paths)
+        # Verify the whole archive before installing the staged files.
+        destination_directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination_directory) as tmp:
+            staging_paths = {name: Path(tmp) / name for name in to_restore}
+            _check_archive_members(archive_path, file_records, staging_paths)
             install = os.replace if overwrite else os.link
             for name, path in to_restore.items():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 install(staging_paths[name], path)
 
         if remove_files:
-            for name, record in files.items():
-                path = _archive_member_path(directory, name)
+            for name, record in file_records.items():
+                path = _archive_member_path(destination_directory, name)
                 if not _matches_archived_file(path, record):
-                    raise ValueError(f'Cannot remove archive because a destination file is missing or differs: {path}')
+                    raise ValueError(f"Cannot remove archive because a destination file is missing or differs: {path}")
 
-            # Move both files aside before dropping the pair. Restore the archive if the manifest move fails.
+            # Defer cleanup until both archive files have moved into the temporary directory.
             with TemporaryDirectory(dir=archive_directory) as tmp:
-                removed_archive = Path(tmp)/archive.name
-                archive.rename(removed_archive)
+                moved_archive = Path(tmp) / archive_path.name
+                archive_path.rename(moved_archive)
                 try:
-                    manifest.rename(Path(tmp)/manifest.name)
+                    manifest_path.rename(Path(tmp) / manifest_path.name)
                 except OSError:
-                    removed_archive.rename(archive)
+                    moved_archive.rename(archive_path)
                     raise
     finally:
-        if remove_files: lock.rmdir()
+        if remove_files: lock_path.rmdir()
 
-    if debug > 0: print(f'DECOMPRESS_FILES: Restored {len(to_restore)} of {len(files)} files to {directory}')
+    if debug > 0: print(f"DECOMPRESS_FILES: Restored {len(to_restore)} of {len(file_records)} files to {destination_directory}")
     return [str(path) for path in to_restore.values()]
+
+######
+def _archive_member_path(directory, name: str):
+    """
+    Maps a filename used inside an archive to the corresponding path on disk.
+
+    For example, the name ``logs/run.out`` maps to ``/work/job/logs/run.out``
+    when directory is ``/work/job``. Compression uses this path to read an
+    original file. Restoration uses it to find where the recovered file should
+    go. The helper rejects absolute names, parent directory references, and
+    paths that pass through symbolic links so files stay inside directory.
+
+    Parameters:
+        directory (Path): Absolute path to the archive's source or restore directory, with symbolic links already resolved.
+        name (str): Filename relative to directory, with forward slashes.
+
+    Returns:
+        Path: Location where the file is read or written, even before it exists.
+    """
+    from pathlib import PurePosixPath
+
+    # Archive member names use the same relative path format on every platform.
+    relative = PurePosixPath(name)
+    if not relative.parts or relative.is_absolute() or ".." in relative.parts or relative.as_posix() != name or "\\" in name or ":" in name:
+        raise ValueError(f"Invalid archive member path: {name!r}")
+    path = directory.joinpath(*relative.parts)
+    if path.resolve() != path:
+        raise ValueError(f"Archive member path traverses a symbolic link: {path}")
+    return path
+
+######
+def _check_archive_members(archive_path: os.PathLike[str], file_records: dict, staging_paths: dict | None=None) -> None:
+    """
+    Checks that a .tar.gz contains exactly the expected files and that their contents match.
+
+    The expected names, sizes, and checksums come from the file records used
+    in the JSON manifest. Compression calls this helper to check the newly
+    written archive before publishing it. During restoration, the helper also
+    extracts the requested files to temporary paths. The caller can then move
+    those files to their final locations after the whole archive passes the check.
+    Missing, unexpected, duplicate, or mismatched entries raise ValueError.
+
+    Parameters:
+        archive_path (Path): Path to the .tar.gz file.
+        file_records (dict): Expected size in bytes and SHA-256 checksum for each relative filename.
+        staging_paths (dict | None): Temporary output paths keyed by relative filename. None checks the archive without extracting files.
+    """
+    import hashlib
+    import tarfile
+
+    # Each manifest entry must occur exactly once in the archive.
+    remaining = set(file_records)
+    with tarfile.open(archive_path, "r:gz") as tar:
+        for member in tar:
+            name = member.name
+            if name not in remaining or not member.isfile() or member.size != file_records[name]["size"]:
+                raise ValueError(f"Unexpected file or size in {archive_path}: {name!r}")
+
+            staged_path = staging_paths.get(name) if staging_paths is not None else None
+            with tar.extractfile(member) as content:
+                if staged_path is None:
+                    digest = hashlib.file_digest(content, "sha256").hexdigest()
+                else:
+                    staged_path.parent.mkdir(parents=True, exist_ok=True)
+                    with staged_path.open("w+b") as staged:
+                        shutil.copyfileobj(content, staged)
+                        staged.seek(0)
+                        digest = hashlib.file_digest(staged, "sha256").hexdigest()
+                    staged_path.chmod(member.mode & 0o777)
+                    os.utime(staged_path, (member.mtime, member.mtime))
+            if digest != file_records[name]["sha256"]:
+                raise ValueError(f"Checksum mismatch in {archive_path}: {name!r}")
+            remaining.remove(name)
+    if remaining:
+        raise ValueError(f"Missing archive member in {archive_path}: {min(remaining)!r}")
+
+######
+def _remove_loose_files(directory, file_records: dict, debug: int=0) -> None:
+    """
+    Frees disk space by deleting original files after they have been archived.
+
+    The caller first verifies the archive and supplies its file list. For each
+    listed file still present in the original directory, the helper compares
+    its size and checksum with the archived values. It deletes the original
+    only if the contents match and the file at that path is still the same
+    one it just read. It keeps files whose contents differ or that change
+    while being checked.
+
+    Parameters:
+        directory (Path): Absolute path to the original files' directory, with symbolic links already resolved.
+        file_records (dict): Sizes and SHA-256 checksums from a verified archive, keyed by relative filename.
+        debug (int): Verbosity level.
+    """
+    import hashlib
+
+    nremoved = 0
+    for name, record in file_records.items():
+        try:
+            path = _archive_member_path(directory, name)
+            if not path.exists(): continue
+            if path.is_file():
+                # Check the checksum and confirm the same file is still at this path.
+                with path.open("rb") as content:
+                    original = os.fstat(content.fileno())
+                    matches  = original.st_size == record["size"] and hashlib.file_digest(content, "sha256").hexdigest() == record["sha256"]
+                current = path.lstat()
+                if matches and os.path.samestat(original, current) and (original.st_mtime_ns, original.st_ctime_ns) == (current.st_mtime_ns, current.st_ctime_ns):
+                    path.unlink()
+                    nremoved += 1
+                    continue
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            # The path now traverses a symbolic link.
+            pass
+        print(f"COMPRESS_FILES: Kept {directory / name} because it differs from the archived file")
+    if debug > 0: print(f"COMPRESS_FILES: Removed {nremoved} archived files")
+
+######
+def _matches_archived_file(path, record: dict) -> bool:
+    """
+    Checks whether a file on disk has the contents recorded when it was archived.
+
+    The JSON manifest records the byte count and checksum for each archived
+    file. The helper compares those values with the local file so verification
+    can detect changes and restoration can skip files that already match.
+
+    Parameters:
+        path (Path): Path to the local file being checked.
+        record (dict): Size in bytes and SHA-256 checksum for that file in the manifest.
+
+    Returns:
+        bool: True if path points to a regular file with the recorded size and checksum.
+    """
+    import hashlib
+
+    if not path.is_file() or path.stat().st_size != record["size"]: return False
+    with path.open("rb") as content:
+        return hashlib.file_digest(content, "sha256").hexdigest() == record["sha256"]
+
+######
+def verify_file_archive(archive_path: str | os.PathLike[str], required_files: Iterable[str]=(), *, remove_files: bool=False, debug: int=0) -> None:
+    """
+    Verifies an existing archive against its manifest and any required loose files.
+
+    Parameters:
+        archive_path (str | PathLike): Path to the .tar.gz file.
+        required_files (iterable[str]): Names that must be archived, relative to the archive directory.
+            Any loose copies of these files are checked against the manifest.
+        remove_files (bool): Removes matching loose files after verification when True.
+        debug (int): Verbosity level.
+    """
+    from pathlib import Path
+    from tarfile import TarError
+
+    archive_path  = Path(archive_path).absolute()
+    manifest_path = archive_path.with_suffix("").with_suffix(".json")
+    directory     = archive_path.parent.resolve()
+    lock_path     = archive_path.with_name(archive_path.name + ".lock")
+    lock_path.mkdir()
+    try:
+        manifest     = load_json(manifest_path)
+        file_records = manifest.get("files") if isinstance(manifest, dict) else None
+        if not isinstance(file_records, dict) or not file_records: raise ValueError(f"Invalid file inventory in {manifest_path}")
+        required_files = set(required_files)
+        missing        = required_files - file_records.keys()
+        if missing: raise ValueError(f"Archive {archive_path} lacks {min(missing)!r}")
+        for name in required_files:
+            path = _archive_member_path(directory, name)
+            if path.exists() and not _matches_archived_file(path, file_records[name]):
+                raise ValueError(f"Loose file differs from its archived copy: {path}")
+        _check_archive_members(archive_path, file_records)
+        if remove_files: _remove_loose_files(directory, file_records, debug=debug)
+    except (TarError, EOFError, KeyError, TypeError) as exc:
+        raise ValueError(f"Cannot verify archive {archive_path}: {exc}") from exc
+    finally:
+        lock_path.rmdir()
 
 ##########
 ## Text ##

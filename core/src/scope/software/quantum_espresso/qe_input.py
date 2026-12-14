@@ -26,7 +26,7 @@ def gen_qe_input(comp: object, debug: int=0):
 
     Parameters:
         comp (Computation): Supplies the source, QC settings and destination comp.inp_path.
-        debug (int): Positive values print additional information about input generation.
+        debug (int): Prints input-generation details at 1 and adds species and spin information at 2 or higher.
 
     Returns:
         None. Creates or overwrites the file at comp.inp_path.
@@ -83,7 +83,6 @@ def gen_qe_input(comp: object, debug: int=0):
     #########################
     ### DETERMINE SPECIES ###
     #########################
-    metal_indices            = get_metal_idxs(istate.labels)           ## Indices of metal atoms in the state
     metal_species            = get_metal_species(istate.labels)        ## 
     species                  = get_label_spin_pairs(comp.source)       ## Spin information is taken from the source
     qe_labels                = get_qe_species_labels(species)
@@ -124,11 +123,11 @@ def gen_qe_input(comp: object, debug: int=0):
         except ValueError: raise ValueError(f"GEN_QE_INPUT: Expected a numeric QE version such as 7.0, 7.3 or 7.3.1, got {comp.qc_data.version!r}") from None
         use_hubbard_card = qe_version >= (7,1)
 
-    if debug >= 0: 
+    if debug > 1:
         print(f"GEN_QE_INPUT: Received {system_type} with this data:")
         print(f"    species:  {species}")
         print(f"    metal_species: {metal_species}")
-        print(f"    metal_indices: {metal_indices}")
+        print(f"    metal_indices: {get_metal_idxs(istate.labels)}")
         print(f"    ismagnetic:    {istate.ismagnetic}")
 
     ####################

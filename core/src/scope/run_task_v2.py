@@ -23,8 +23,9 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
         inp_paths (list): SCOPE task files, processed in order.
         global_env (str | object): Environment file or loaded Environment.
         handle_errors (bool): Archives failed outputs and allow same-run retries.
-        debug (int): At 1, prints a numbered trace and a final summary.
-            Higher levels include details from the parsers and queue checks.
+        debug (int): At 1, prints a numbered trace, a summary for each findiff
+            Job, and a final recap. Higher levels include individual findiff
+            Computations and details from the parsers and queue checks.
 
     Returns:
         str: Unresolved failures or exhausted recovery strategies.
@@ -58,6 +59,7 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
     unavailable_branches = set()
     jobs_seen = set()
     jobs_evaluated = set()
+    stored_jobs = []
 
     for task_number, inp_path in enumerate(inp_paths,1):
         if debug > 0:
@@ -112,10 +114,17 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                 if debug > 0: print('RUN_TASK, step 2.2: Creating Job from task settings.')
                 job = workflow.add_job(job_data)
                 system.should_save = True
-            else:
+            if debug > 0:
+                jobs_seen.add(job)
+
+            # Keep the Job's recorded registration, completion and success flags.
+            if getattr(job,'is_stored',False):
+                if debug > 0: print(f'RUN_TASK, step 2.2: {job.name!r} is stored. Skipping setup (isregistered={job.isregistered}, isfinished={job.isfinished}, isgood={job.isgood}).')
+                continue
+
+            if exists:
                 if debug > 0: print('RUN_TASK, step 2.2: Checking stored Job settings.')
                 job.check_job_data(inp_path=inp_path, debug=debug)
-            if debug > 0: jobs_seen.add(job)
             if not job.check_requisites(debug=max(debug-1,0)):
                 if debug > 0:
                     if not job.requisites_fulfilled: print(f'RUN_TASK, step 2.3: Waiting for required Jobs: {job.requisites}')
@@ -126,8 +135,11 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                 print(f'RUN_TASK, step 2.4: Setting up computations (job_setup={job.job_setup!r}).')
                 job_number = workflow.jobs.index(job)+1
 
+            is_findiff = job.job_setup == 'findiff'
+            comp_debug = 0 if is_findiff and debug == 1 else debug
             array_computations = None
-            if job.job_setup == 'findiff' and options.want_submit:
+            active_findiff = 0
+            if is_findiff and options.want_submit:
                 if global_env.scheduler not in ['slurm','sge']:
                     report += f'{job.path} --> Submitting a findiff Job with run_task_v2 requires Slurm or SGE.\n'
                     continue
@@ -141,23 +153,25 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
                 # Recognizes individual submissions made before this Job used arrays.
                 active_names = {active_jobs[job_id][1] for job_id in active_ids if job_id.isdigit()}
                 array_computations = []
-                skipped_active = 0
 
             # 3) Processes each Computation, including continuations appended during this invocation.
             report += job.set_computations_from_setup(qc_data, debug=debug) or ''
             if debug > 0 and not job.computations: print('    No computations to process for this Job.')
+            if is_findiff and debug > 0:
+                initial_attempts = len(job.computations)
+                registered_before = {comp for comp in job.computations if comp.isregistered}
             for comp_number, comp in enumerate(job.computations,1):
-                if debug > 0:
+                if comp_debug > 0:
                     keyword = f' -> Keyword: {comp.keyword!r}' if comp.keyword else ''
                     print_inside_heading(f' {system.name} -> {branch.name} -> {workflow.name} -> {job.name} -> Step: {comp.step} -> Run: {comp.run_number}{keyword}')
                     print(f'RUN_TASK, step 3.0: Job {job_number}/{len(workflow.jobs)}, computation {comp_number}/{len(job.computations)}')
-                if array_computations is not None and not options.ignore_submitted:
-                    if str(getattr(comp,'job_id',None)) in active_ids or comp.name in active_names:
-                        skipped_active += 1
-                        if debug > 0: print('    Already queued or running. Waiting for output.')
+                if array_computations is not None and (str(getattr(comp,'job_id',None)) in active_ids or comp.name in active_names):
+                    active_findiff += 1
+                    if not options.ignore_submitted:
+                        if comp_debug > 0: print('    Already queued or running. Waiting for output.')
                         continue
-                message = process_computation(comp, inp_path, global_env, options, handle_errors=handle_errors, array_computations=array_computations, debug=debug)
-                if debug > 0 and message: print(f'    {message.rstrip()}')
+                message = process_computation(comp, inp_path, global_env, options, handle_errors=handle_errors, array_computations=array_computations, debug=comp_debug)
+                if comp_debug > 0 and message: print(f'    {message.rstrip()}')
                 report += message
 
             job.register(debug=max(debug-1,0))
@@ -165,18 +179,35 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
             if debug > 0: jobs_evaluated.add(job)
 
             # 5.4) Submits the collected finite-difference Computations.
-            if debug > 0 and array_computations is not None:
-                print_findiff_summary(job, len(array_computations), skipped_active)
+            if is_findiff and debug > 0:
+                registered = sum(comp.isregistered and comp not in registered_before for comp in job.computations)
+                retries    = len(job.computations)-initial_attempts
+                ready      = None if array_computations is None else len(array_computations)
+                print_findiff_summary(job, registered, retries, ready, active_findiff)
             if array_computations:
                 message = submit_findiff_arrays(job, array_computations, global_env, options, active_jobs, debug=debug)
                 if debug > 0 and message: print(f'    {message.rstrip()}')
                 report += message
+            elif is_findiff and job.isgood and job.isfinished and active_findiff == 0:
+                try:
+                    job.store_computations(debug=debug)
+                except (OSError, ValueError) as exc:
+                    report += f'{job.path} --> Could not store {job.name!r}: {exc}\n'
+                else:
+                    stored_jobs.append(job)
 
         # 6) Updates branch status and saves pending changes.
         branch.register(debug=max(debug-1,0))
         if getattr(system,'should_save',False):
             system.save()
             saved_to = None if system.should_save else system.system_file
+            if not system.should_save:
+                for job in stored_jobs:
+                    try:
+                        job.remove_stored_files(debug=debug)
+                    except (OSError, ValueError) as exc:
+                        report += f'{job.path} --> Could not remove loose files for {job.name!r}: {exc}\n'
+                stored_jobs.clear()
     if debug > 0:
         print_run_recap(system.name, len(inp_paths), jobs_evaluated, report, skipped_jobs=len(jobs_seen-jobs_evaluated), saved_to=saved_to)
     return report
@@ -208,12 +239,17 @@ def print_run_recap(system_name: str, task_count: int, jobs: set, report: str, *
     if saved_to: print(f'    Saved to {saved_to}')
 
 ######
-def print_findiff_summary(job: object, ready: int, skipped_active: int) -> None:
-    """Prints the Job and the number of Computations considered for array submission."""
+def print_findiff_summary(job: object, registered: int, retries: int, ready: int | None, active: int) -> None:
+    """Summarizes finite-difference progress for one pass through the Job."""
     workflow = job._workflow
     branch   = workflow._branch
+    expected = 6*len(job.source.labels)+1
+    converged = {comp.keyword for comp in job.computations if not comp.has_update and comp.isregistered and comp.isfinished and comp.isgood and comp.input_exists and comp.output_exists and getattr(comp,'forces',None) is not None}
     print_inside_heading(f'RUN_TASK: Finite-differences Summary for {branch._system.name} -> {branch.name} -> {workflow.name} -> {job.name}')
-    print(f'    Computations ready to submit: {ready}. Skipped (queued or running): {skipped_active}.')
+    print(f'    Converged points with forces: {len(converged):,}/{expected:,}. Outputs registered this pass: {registered:,}. Retry attempts added: {retries:,}.')
+    if ready is None: print('    Submission is disabled for this pass.')
+    else:             print(f'    Ready to submit: {ready:,}. Queued or running: {active:,}.')
+    if job.isfinished and job.isgood: print(f'    VNMs available on State {job.fstate!r}.')
 
 ######
 def print_findiff_capacity(environment: object, active_jobs: int, active_cores: int, deferred: int) -> None:
@@ -262,7 +298,7 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
         if queue is None: return f'{job.path} --> No available partition for the findiff array.\n'
         for comp in members:
             comp.add_submission_init(nprocs=procs, queue=queue)
-            comp.prepare_input(overwrite=options.overwrite_inputs, debug=debug)
+            comp.prepare_input(overwrite=options.overwrite_inputs, debug=debug if debug > 1 else 0)
 
         descriptor, sub_path = mkstemp(prefix=f'{job_name}.array-',suffix='.sub',dir=job.path)
         os.close(descriptor)
