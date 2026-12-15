@@ -429,7 +429,18 @@ class Job(object):
         if self.path[-1] != '/': self.path += '/'
         ## Corrects self.job_setup in case the user forgets to change
         if self.type == 'findiff': self.job_setup = 'findiff'
-        
+    ####################
+    ## Dunder Methods ##
+    ####################
+    def __setstate__(self, state: dict) -> None:
+        from scope.classes_input import interpret_job_recovery
+        """Restores a saved Job and normalizes its recovery settings."""
+        self.__dict__.update(state)
+        if getattr(self,'job_data',None) is not None: interpret_job_recovery(self.job_data)
+
+    ################
+    ## Properties ##
+    ################
     @property
     def elapsed_time(self):
         if getattr(self,'is_stored',False) and hasattr(self,'_stored_elapsed_time'): return self._stored_elapsed_time
@@ -440,6 +451,9 @@ class Job(object):
         if getattr(self,'is_stored',False) and hasattr(self,'_stored_ncomputations'): return self._stored_ncomputations
         return len(self.computations)
 
+    #############
+    ## Methods ## 
+    #############
     def get_wf_path(self, keyword: str='', debug: int=0) -> str | None:
         """Returns the planned Job/Workflow wf path for a keyword chain, or None when disabled.
 
@@ -493,8 +507,10 @@ class Job(object):
         Incoming settings include input defaults. Updates the Job attributes
         that mirror job_data and marks changed settings for saving.
         """
+        from scope.classes_input import interpret_job_recovery
         self.job_data         = new_job_data
         self.job_data        += old_job_data
+        interpret_job_recovery(self.job_data)
         ## This is done to mimic the __init of a job class
         self.name             = new_job_data.job.lower()
         self.type             = new_job_data.job_type.lower()

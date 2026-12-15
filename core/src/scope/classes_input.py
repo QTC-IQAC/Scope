@@ -5,14 +5,6 @@ from ast import literal_eval
 from fnmatch import fnmatchcase
 from scope.parse_general import parse_time
 
-######################
-def interpret_software(name: str):
-    if   name == 'g16' or name == 'gaussian': software = 'g16'
-    elif name == 'qe' or name == 'quantum_espresso' or name == 'quantum_espresso' or name == 'espresso': software = 'qe'
-    else: 
-        raise ValueError(f"INTERPRET SOFTWARE: software {name} not recognized. Available options are 'g16' or 'qe'. EXITING")
-    return software
-
 #######################
 ##### INPUT CLASS #####
 #######################
@@ -227,7 +219,8 @@ def check_job_data(data: object, debug: int=0) -> None:
         - job: nonempty string.
         - istate: nonempty string.
         - fstate: nonempty string.
-        - recovery: nonempty strategy name. QE in run_task_v2() accepts 'standard', 'solver_and_mixing', 'random_mixing' and 'random_all'.
+        - scf_recovery: nonempty SCF strategy name for run_task_v2(), defaulting to 'standard'. Accepts legacy 'recovery' when 'scf_recovery' is absent.
+        - opt_recovery: nonempty Optimization recovery strategy for run_task_v2(), defaulting to 'standard'.
         - save_wf: False, None, True, 'job' or 'workflow'; string aliases 'none', 'false' and 'true' are also accepted, ignoring case and surrounding spaces.
         - job_setup: 'regular', 'rep_opt', 'findiff' or 'find_minimum'.
         - max_steps: positive integer for 'rep_opt' or 'find_minimum'.
@@ -248,10 +241,12 @@ def check_job_data(data: object, debug: int=0) -> None:
         if hasattr(data,setting) and (not isinstance(getattr(data,setting),str) or not getattr(data,setting).strip()):
             raise ValueError(f"CHECK_JOB_DATA: {setting} must be a nonempty name")
 
-    # Checks the recovery strategy name; the software checks its availability.
-    recovery = getattr(data,'recovery','standard')
-    if not isinstance(recovery,str) or not recovery.strip():
-        raise ValueError("CHECK_JOB_DATA: recovery must be a nonempty strategy name")
+    # Checks the recovery strategy names; each software checks its available strategies.
+    scf_recovery = getattr(data,'scf_recovery',getattr(data,'recovery','standard'))
+    opt_recovery = getattr(data,'opt_recovery','standard')
+    for setting, strategy in [('scf_recovery',scf_recovery),('opt_recovery',opt_recovery)]:
+        if not isinstance(strategy,str) or not strategy.strip():
+            raise ValueError(f"CHECK_JOB_DATA: {setting} must be a nonempty strategy name")
 
     # Checks the wavefunction storage mode and its accepted aliases.
     save_wf = getattr(data,'save_wf',False)
@@ -373,10 +368,9 @@ def fill_job_data(data: object, debug: int=0):
     if not hasattr(data,"constrains"):    data._add_attr("constrains", ['self'])
     if not hasattr(data,"must_be_good"):  data._add_attr("must_be_good", True)
     if not hasattr(data,"save_wf"):       data._add_attr("save_wf", False)
-    if not hasattr(data,"recovery"):      data._add_attr("recovery", "standard")
 
     data._mod_attr('job_setup',data.job_setup.strip().lower())
-    data._mod_attr('recovery',data.recovery.strip().lower())
+    interpret_job_recovery(data)
 
     # None also disables storage of the wavefunction. Input_data reads an unquoted None as the string 'none'.
     save_wf = data.save_wf
@@ -545,7 +539,9 @@ def read_section(lines: list, section: str, debug: int=0):
             section_lines.append(line)
     return section_lines
 
-##############
+###############
+## Interpret ##
+###############
 def interpret_workflow_from_user(sys: object, job_data: object, debug: int=0):
     """Expands the user selection in job_data.workflow into a unique list of workflow names.
 
@@ -576,3 +572,30 @@ def interpret_workflow_from_user(sys: object, job_data: object, debug: int=0):
 
     if debug > 0: print(f"INTERPRET_WORKFLOW_FROM_USER: Selected {len(workflows)} workflows: {workflows}")
     return workflows
+
+def interpret_job_recovery(job_data: object) -> None:
+    """Normalizes the SCF and geometry recovery strategies in Job input data.
+
+    Both strategies default to 'standard'. Uses the legacy recovery setting
+    when scf_recovery is absent. Updates job_data in place and removes the
+    legacy key from both its attributes and its input dictionary.
+    """
+    # Resolves the strategy names, allowing "recovery" as a legacy SCF setting.
+    scf_recovery = getattr(job_data,'scf_recovery',getattr(job_data,'recovery','standard'))
+    opt_recovery = getattr(job_data,'opt_recovery','standard')
+
+    # Normalizes names and updates the attributes and input dictionary together.
+    for setting, strategy in [('scf_recovery',scf_recovery),('opt_recovery',opt_recovery)]:
+        if isinstance(strategy,str): strategy = strategy.strip().lower()
+        job_data._mod_attr(setting,strategy)
+
+    # Removes the old spelling after storing the current settings.
+    if hasattr(job_data,'recovery'): del job_data.recovery
+    job_data.dct.pop('recovery',None)
+
+def interpret_software(name: str):
+    if   name == 'g16' or name == 'gaussian': software = 'g16'
+    elif name == 'qe' or name == 'quantum_espresso' or name == 'quantum_espresso' or name == 'espresso': software = 'qe'
+    else:
+        raise ValueError(f"INTERPRET SOFTWARE: software {name} not recognized. Available options are 'g16' or 'qe'. EXITING")
+    return software

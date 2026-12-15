@@ -1,9 +1,10 @@
 """Defines Gaussian recovery strategies and minimum-search cycle settings.
 
-Each recover_g16_* function receives the preceding Computation and the strategy
-selected in job_data.recovery. It returns (qc_data, message). A copy of the QC
-settings configures the next attempt. Returning None for qc_data ends recovery.
-The runner creates and submits Computations and handles their output files.
+Each recover_g16_* function receives the preceding Computation and a strategy
+name. The runner uses job_data.scf_recovery for SCF failures and
+job_data.opt_recovery for geometry recovery. Each function returns (qc_data, message), with
+None for qc_data when recovery stops. The runner creates and submits
+Computations and handles their output files.
 
 get_attempt_number() supplies the next recovery attempt number for this
 function's origin, counting created Computations in the same keyword/step up
@@ -18,12 +19,8 @@ starting State; fstate selects the State receiving the results. The current
 Computation and its settings remain unchanged. Messages may be empty; report
 messages end with a newline and separate paths from text with ' --> '.
 
-A Job passes the same recovery name to every recovery function it needs.
-A custom optimization strategy may therefore also need an SCF strategy with
-that name, so it can handle electronic convergence failures during optimization.
-
-To add a strategy, insert an elif branch before a function's final else and
-update its list of available names. For example, a two-attempt TS strategy uses
+To add a strategy in code, insert an elif branch before a function's final else
+and update its list of available names. For example, a two-attempt TS strategy uses
 the attempt_number calculated at the beginning of recover_g16_ts()::
 
     elif recovery == 'two_attempts':
@@ -37,9 +34,9 @@ the attempt_number calculated at the beginning of recover_g16_ts()::
             return None, f'{comp.out_path} --> Two recovery attempts exhausted.\\n'
         return qc_data, ''
 
-The input then selects recovery='two_attempts'. The example retains istate.
-Strategies run only when a new continuation is needed;
-existing continuations are reused without calling these functions.
+The task selects this branch with opt_recovery='two_attempts'.
+Strategies run when a new continuation is needed. The runner reuses existing
+continuations without calling these functions.
 """
 from copy import deepcopy
 from scope.classes_workflow import get_attempt_number

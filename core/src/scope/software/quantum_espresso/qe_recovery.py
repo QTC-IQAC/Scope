@@ -1,9 +1,10 @@
 """Defines selectable Quantum Espresso recovery strategies.
 
-recover_qe_scf() and recover_qe_opt() receive the preceding Computation and
-the strategy name from job_data.recovery. They return copied QC settings and
-a report message. A strategy returns None in place of the settings when its
-attempts are exhausted. The runner creates and submits the Computation.
+recover_qe_scf() uses the strategy named in job_data.scf_recovery.
+recover_qe_opt() uses the strategy named in job_data.opt_recovery. Both
+return copied QC settings and a report message. A strategy returns None
+in place of the settings when its attempts are exhausted. The runner
+creates and submits the Computation.
 
 get_attempt_number() supplies the next recovery attempt number for this
 function's origin, counting created Computations in the same keyword/step up
@@ -27,9 +28,6 @@ istate selects the starting State and fstate selects the State receiving
 the results. A report message ends with a newline and separates the output
 path from the action with ' --> '.
 
-A Job passes the same recovery name to electronic and geometry optimization
-recovery. A new strategy for a relax or vc-relax Job should support both.
-
 Keep the numbered blocks for a new SCF strategy together in its own function
 and call it from recover_qe_scf(). This short inline example shows how the
 attempt number selects the settings and when the strategy stops::
@@ -45,7 +43,7 @@ attempt number selects the settings and when the strategy stops::
             return None, f'{comp.out_path} --> Two recovery attempts exhausted.\\n'
         message = ''
 
-The input then selects recovery='two_attempts'. The SCF dispatcher selects
+The input then selects scf_recovery='two_attempts'. The SCF dispatcher selects
 the starting geometry and requests high verbosity.
 The runner calls a strategy when it needs a new continuation. It reuses an
 existing continuation with its recorded QC settings.
@@ -73,7 +71,7 @@ def recover_qe_scf(comp: object, recovery: str='standard', debug: int=0) -> tupl
 
     Parameters:
         comp (object): Preceding Computation in the same Job, keyword and step.
-        recovery (str): Strategy selected in job_data.recovery.
+        recovery (str): Strategy selected in job_data.scf_recovery.
         debug (int): Verbosity level.
 
     Returns:
@@ -118,12 +116,11 @@ def recover_qe_opt(comp: object, recovery: str='standard', debug: int=0) -> tupl
     the initial State. Recovery runs have no fixed limit and warn from the
     tenth attempt.
 
-    'solver_and_mixing', 'random_mixing', 'adaptive_mixing' and 'random_all'
-    use this same optimization policy. Each selects its own settings for SCF recovery.
+    All strategy names currently use the standard optimization policy.
 
     Parameters:
         comp (object): Preceding relax or vc-relax Computation.
-        recovery (str): Strategy selected in job_data.recovery.
+        recovery (str): Strategy selected in job_data.opt_recovery.
         debug (int): Verbosity level.
 
     Returns:

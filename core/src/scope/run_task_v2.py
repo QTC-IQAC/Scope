@@ -268,7 +268,9 @@ def print_findiff_capacity(environment: object, active_jobs: int, active_cores: 
     print(f'    Each Computation requests {environment.requested_procs} cores.')
     if deferred: print(f'    Waiting for job or core capacity. Computations deferred: {deferred}.')
 
-########
+########################
+## Special Submission ##
+########################
 def submit_findiff_arrays(job: object, computations: list, environment: object, options: object, active_jobs: dict, debug: int=0) -> str:
     """Prepares and submits eligible finite-difference SCFs in job arrays.
 
@@ -328,8 +330,9 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
             return f'{system.system_file} --> Could not save the Computation IDs for array {array_id}.\n'
     return ''
 
-
-########
+###################
+## Other Methods ##
+###################
 def process_computation(comp: object, inp_path: str, environment: object, options: object, handle_errors: bool=False, *, array_computations: list | None=None, debug: int=0) -> str:
     """Processes one Computation using the current task input and available files.
 
@@ -488,19 +491,6 @@ def handle_continuation(comp: object, environment: object, options: object, regi
     return report
 
 
-def recover_scf(comp: object, debug: int=0) -> tuple[object | None,str]:
-    """Creates or reuses an SCF retry for the supplied Computation.
-
-    Expects the caller to have identified an SCF failure. Delegates QC settings,
-    attempt limits, construction and reporting to set_continuation_computation().
-
-    Returns:
-        tuple[Computation | None, str]: Continuation Computation and report message
-        Continuation is None when no further automatic SCF retry is available.
-    """
-    new_comp, message = set_continuation_computation(comp, 'scf', debug=debug)
-    return new_comp, message
-
 def handle_failed_output(comp: object, environment: object, options: object, handle_errors: bool=False, continuation_stopped: bool=False, registration_worked: bool=False, *, array_computations: list | None=None, debug: int=0) -> str:
     """Preserves, archives or retries an output whose registration failed.
 
@@ -579,6 +569,64 @@ def handle_failed_output(comp: object, environment: object, options: object, han
         return f'Retry pending for {comp.out_path} --> Automatic submission is disabled.\n'
     return f'Retry pending for {comp.out_path} --> Run SCOPE again to prepare and submit the next attempt.\n'
 
+##############
+## Recovery ##
+##############
+def get_recovery_settings(comp: object, typ: str, debug: int=0) -> tuple[object | None,str,str]:
+    """Returns the settings, strategy name and report for a continuation.
+
+    Uses the Job's scf_recovery for electronic convergence failures and
+    opt_recovery for geometry continuations. Both default to 'standard'.
+    The settings are None when the selected strategy has no further attempt.
+    Raises ValueError for unsupported software or recovery types.
+
+    Parameters:
+        comp (object): Preceding Computation in the Job.
+        typ (str): 'scf', 'opt', 'ts' or 'rep_opt'.
+        debug (int): Verbosity passed to the strategy.
+    """
+    recover = None
+
+    # Selects the routine for the software and the requested continuation.
+    if comp.software == 'g16':
+        from scope.software.gaussian import g16_recovery
+
+        if typ == 'scf':
+            recover = g16_recovery.recover_g16_scf
+        elif typ in ['opt','rep_opt'] and comp.type == 'opt':
+            recover = g16_recovery.recover_g16_opt
+        elif typ == 'ts' and comp.type == 'ts':
+            recover = g16_recovery.recover_g16_ts
+    elif comp.software == 'qe':
+        from scope.software.quantum_espresso import qe_recovery
+
+        if typ == 'scf':
+            recover = qe_recovery.recover_qe_scf
+        elif typ in ['opt','rep_opt'] and comp.type in ['opt','relax','vc-relax']:
+            recover = qe_recovery.recover_qe_opt
+    else:
+        raise ValueError(f'GET_RECOVERY_SETTINGS: No recovery functions exist for software={comp.software!r}')
+    if recover is None:
+        raise ValueError(f'GET_RECOVERY_SETTINGS: No {typ!r} recovery function for software={comp.software!r}, computation type={comp.type!r}')
+
+    setting  = 'scf_recovery' if typ == 'scf' else 'opt_recovery'
+    strategy = getattr(comp._job.job_data,setting,'standard')
+    qc_data, message = recover(comp, recovery=strategy, debug=debug)
+    return qc_data, strategy, message
+
+
+def recover_scf(comp: object, debug: int=0) -> tuple[object | None,str]:
+    """Creates or reuses an SCF retry for the supplied Computation.
+
+    Expects the caller to have identified an SCF failure. Delegates QC settings,
+    attempt limits, construction and reporting to set_continuation_computation().
+
+    Returns:
+        tuple[Computation | None, str]: Continuation Computation and report message
+        Continuation is None when no further automatic SCF retry is available.
+    """
+    new_comp, message = set_continuation_computation(comp, 'scf', debug=debug)
+    return new_comp, message
 
 def recover_optimization(comp: object, debug: int=0) -> str:
     """Selects recovery for an unsuccessful optimization or transition-state search.
@@ -610,7 +658,9 @@ def recover_optimization(comp: object, debug: int=0) -> str:
         return message
     return ''
 
-
+##################
+## Continuation ##
+##################
 def continue_rep_opt(comp: object, registration_worked: bool, debug: int=0) -> str:
     """Records a rep_opt attempt's energy and decides whether another step is needed.
 
@@ -663,15 +713,9 @@ def set_continuation_computation(comp: object, typ: str, debug: int=0) -> tuple[
         typ (str): scf/opt/ts keep the step and advance run_number; rep_opt
             advances the step and starts run 1. All retain the keyword.
 
-    Selects a recovery function for the software and requested recovery type.
-    That function receives job_data.recovery (default 'standard') and chooses
-    QC settings, starting State, attempt limits and report messages. Unsupported
-    software/type combinations raise ValueError.
-
     Reuses existing continuations without re-evaluating their strategy and
-    returns an empty message. Otherwise constructs the selected continuation
-    and returns its strategy's message. Repetitive optimizations use the
-    software's optimization strategy for each new step.
+    returns an empty message. For a new attempt, obtains settings from
+    get_recovery_settings() and returns the selected strategy's message.
 
     A new run marks the preceding run has_update=True; a rep_opt step does not.
     New Computations receive origin='<software>_<typ>_recovery_<strategy>'.
@@ -692,33 +736,10 @@ def set_continuation_computation(comp: object, typ: str, debug: int=0) -> tuple[
     job    = comp._job
     system = job._workflow._branch._system
 
-    # 1) Selects the right function depending on software and typ variables; it selects the requested strategy.
-    ## G16 recovery functions
-    if comp.software == 'g16':
-        if typ == 'scf':
-            from scope.software.gaussian.g16_recovery import recover_g16_scf as get_recovery_settings
-        elif typ in ['opt','rep_opt'] and comp.type == 'opt':
-            from scope.software.gaussian.g16_recovery import recover_g16_opt as get_recovery_settings
-        elif typ == 'ts' and comp.type == 'ts':
-            from scope.software.gaussian.g16_recovery import recover_g16_ts as get_recovery_settings
-        else:
-            raise ValueError(f'SET_CONTINUATION_COMPUTATION: No {typ!r} recovery function for software={comp.software!r}, computation type={comp.type!r}')
-    ## QE recovery functions
-    elif comp.software == 'qe':
-        if typ == 'scf':
-            from scope.software.quantum_espresso.qe_recovery import recover_qe_scf as get_recovery_settings
-        elif typ in ['opt','rep_opt'] and comp.type in ['opt','relax','vc-relax']:
-            from scope.software.quantum_espresso.qe_recovery import recover_qe_opt as get_recovery_settings
-        else:
-            raise ValueError(f'SET_CONTINUATION_COMPUTATION: No {typ!r} recovery function for software={comp.software!r}, computation type={comp.type!r}')
-    else:
-        raise ValueError(f'SET_CONTINUATION_COMPUTATION: No recovery functions exist for software={comp.software!r}')
-
-    # 2) Reuses an existing run or step before evaluating new settings.
-    if typ == 'rep_opt' and comp.step >= getattr(job.job_data,'max_steps',5): 
+    # 1) Reuses an existing run or step before evaluating new settings.
+    if typ == 'rep_opt' and comp.step >= getattr(job.job_data,'max_steps',5):
         return None, ''
 
-    # 3) Sets Step and Run numbers
     step = comp.step+1 if typ == 'rep_opt' else comp.step
     run  = 1           if typ == 'rep_opt' else comp.run_number+1
 
@@ -730,16 +751,15 @@ def set_continuation_computation(comp: object, typ: str, debug: int=0) -> tuple[
         if debug > 0: print(f'    Using existing {typ} continuation: step {step}, run {run}.')
         return new_comp, ''
 
-    # 3) Obtains QC settings and a report from the requested strategy.
-    recovery = getattr(job.job_data,'recovery','standard')
-    qc_data, message = get_recovery_settings(comp, recovery=recovery, debug=debug)
+    # 2) Obtains the QC settings, selected strategy and message.
+    qc_data, recovery, message = get_recovery_settings(comp, typ, debug=debug)
     if qc_data is None:
         if comp.has_update:
             comp.has_update = False
             system.should_save = True
         return None, message
 
-    # 4) Constructs the Computation and updates hierarchy registration flags.
+    # 3) Constructs the Computation and updates hierarchy registration flags.
     new_comp = job.add_computation(qc_data, step, comp.path, comp_keyword=comp.keyword, is_update=typ != 'rep_opt', debug=max(debug-1,0))
     new_comp.origin = f'{comp.software}_{typ}_recovery_{recovery}'
     new_comp.set_name()
@@ -752,3 +772,6 @@ def set_continuation_computation(comp: object, typ: str, debug: int=0) -> tuple[
         if typ == 'rep_opt': print(f'    Created optimization step {step}, run {run} from State {qc_data.istate!r}.')
         else: print(f'    Created {typ} continuation: step {step}, run {run} from State {qc_data.istate!r} (strategy={recovery!r}).')
     return new_comp, message
+
+
+
