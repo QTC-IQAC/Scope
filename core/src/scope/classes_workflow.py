@@ -451,9 +451,9 @@ class Job(object):
         if getattr(self,'is_stored',False) and hasattr(self,'_stored_ncomputations'): return self._stored_ncomputations
         return len(self.computations)
 
-    #############
-    ## Methods ## 
-    #############
+    ##################
+    ## Wavefunction ##
+    ##################
     def get_wf_path(self, keyword: str='', debug: int=0) -> str | None:
         """Returns the planned Job/Workflow wf path for a keyword chain, or None when disabled.
 
@@ -469,6 +469,12 @@ class Job(object):
         if not self.computations: raise ValueError("JOB.GET_WF_PATH: No computations are available to determine the software")
         software = self.computations[0].software
         if any(comp.software != software for comp in self.computations): raise ValueError("JOB.GET_WF_PATH: Job computations must use the same software")
+        wf_path = self._format_wf_path(software, keyword, save_wf)
+        if debug > 0: print(f"JOB.GET_WF_PATH: {keyword=}, {wf_path=}")
+        return wf_path
+
+    def _format_wf_path(self, software: str, keyword: str, save_wf: str | bool) -> str:
+        """Builds the checkpoint path for a Job or Workflow without checking current settings."""
         if   software == 'qe':  extension = '.save'
         elif software == 'g16': extension = '.chk'
         else: raise ValueError(f"JOB.GET_WF_PATH: software '{software}' is not supported")
@@ -483,10 +489,11 @@ class Job(object):
             filename.add_item(Filename_item('job_name', self.name))
             path = self.path
         if keyword != '': filename.add_item(Filename_item('keyword', keyword))
-        wf_path = os.path.join(path, filename.get_name(suffix=extension))
-        if debug > 0: print(f"JOB.GET_WF_PATH: {keyword=}, {wf_path=}")
-        return wf_path
+        return os.path.join(path, filename.get_name(suffix=extension))
 
+    ##############
+    ## Job Data ##
+    ##############
     def check_job_data(self, inp_path: str, debug: int=0):
         from scope.classes_input import set_input_data
         if debug > 0: print(f"CHECK_JOB_DATA: reading job_data from path: {inp_path}")
@@ -501,6 +508,9 @@ class Job(object):
         if debug > 0: print(f"CHECK_JOB_DATA: no changes in job_data")
         return False
 
+    ###################
+    ## Other Methods ##
+    ###################
     def update_job_data(self, old_job_data, new_job_data, debug: int=0):
         """Applies incoming Job settings and retains old settings absent from them.
 
@@ -680,7 +690,7 @@ class Job(object):
         return os.path.join(self.path, f'{system.name}_{self._workflow.name}_{self.name}.tar.gz')
 
     def _archive_contents(self) -> tuple[list, dict]:
-        """Collects the Job's existing files and their associations with attempts."""
+        """Collects the Job's files, attempt records and shared files to keep on disk."""
         import re
         from pathlib import Path
 
@@ -689,6 +699,8 @@ class Job(object):
         # Collect known files for each attempt. A shared Job directory may contain other Jobs.
         attempts = []
         files = []
+        wf_paths = set()
+        shared_wf_paths = set()
         for comp in self.computations:
             paths = {
                 'input': comp.inp_path,
@@ -702,29 +714,57 @@ class Job(object):
             attempts.append({'keyword': comp.keyword, 'step': int(comp.step), 'run_number': int(comp.run_number), 'files': members})
             files.extend(members.values())
 
+            # Finds existing checkpoints even when the current save_wf setting is off.
+            if comp.software in ['qe','g16']:
+                job_wf = Path(self._format_wf_path(comp.software, comp.keyword, 'job')).absolute()
+                workflow_wf = Path(self._format_wf_path(comp.software, comp.keyword, 'workflow')).absolute()
+                wf_paths.update([job_wf, Path(comp.out_path).absolute().with_suffix(job_wf.suffix)])
+                recorded_wf = getattr(comp,'wf_path',None)
+                if recorded_wf is not None: wf_paths.add(Path(recorded_wf).absolute())
+                if getattr(self.job_data,'save_wf',False) == 'workflow' or workflow_wf in wf_paths:
+                    wf_paths.add(workflow_wf)
+                    shared_wf_paths.add(workflow_wf)
+
         # Array scripts and logs use the Job's submission name. Array log names
         # separate the array and element IDs with underscores in Slurm and dots in SGE.
         prefix = f'{self._workflow._branch._system.name}_{self.source.name}_{self.name}'
         array_names = re.compile(re.escape(prefix)+r'(?:\.array-[^/]+\.sub|_\d+_\d+\.std(?:out|err)|\.\d+\.\d+\.std(?:out|err))')
         array_files = sorted(path.name for path in directory.iterdir() if array_names.fullmatch(path.name) and path.is_file())
         files.extend(array_files)
+
+        # A checkpoint may cover several attempts. Include each local file once.
+        keep_files = []
+        for wf_path in sorted(wf_paths):
+            if not wf_path.is_relative_to(directory) or not os.path.lexists(wf_path): continue
+            if wf_path.is_symlink(): raise ValueError(f'Cannot archive a linked wavefunction: {wf_path}')
+            wf_members = wf_path.rglob('*') if wf_path.is_dir() else [wf_path]
+            for path in wf_members:
+                if path.is_dir() and not path.is_symlink(): continue
+                name = path.relative_to(directory).as_posix()
+                files.append(name)
+                if wf_path in shared_wf_paths: keep_files.append(name)
+
         metadata = {'job': self.name, 'workflow': self._workflow.name, 'computations': attempts, 'array_files': array_files}
+        if keep_files: metadata['shared_wf_files'] = keep_files
         return files, metadata
 
     def compress(self, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> str:
         """Archives the Job's existing computation files and returns the archive path.
 
         The manifest associates files with their Computation's keyword, step and
-        run number. Array scripts and logs are listed separately. With
-        remove_files=True, removes matching originals after verifying and writing
-        the archive. Computations and State results remain in memory.
+        run number. Includes array scripts, array logs and wavefunctions in the
+        Job's directory. With remove_files=True, removes matching originals
+        after verifying and writing the archive. Keeps workflow-shared
+        wavefunctions available to other Jobs. Computations and State results
+        remain in memory.
         Requires at least one file and raises FileExistsError if the archive or
         manifest already exists, unless overwrite=True replaces both.
         """
         from scope.read_write import compress_files
 
         files, metadata = self._archive_contents()
-        return compress_files(self._archive_path(), files, metadata=metadata, overwrite=overwrite, remove_files=remove_files, debug=debug)
+        keep_files = metadata.pop('shared_wf_files',())
+        return compress_files(self._archive_path(), files, metadata=metadata, overwrite=overwrite, remove_files=remove_files, keep_files=keep_files, debug=debug)
 
     def decompress(self, destination: str | os.PathLike[str] | None=None, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> list[str]:
         """Restores Job files and returns the paths restored without registering results.
@@ -760,6 +800,7 @@ class Job(object):
             raise ValueError(f'Job {self.name!r} must be registered and finished before storing its Computations')
 
         files, metadata = self._archive_contents()
+        keep_files = metadata.pop('shared_wf_files',())
         required = {Path(path).absolute().relative_to(archive.parent).as_posix() for comp in self.computations if not comp.has_update for path in (comp.inp_path, comp.out_path)}
         manifest = archive.with_suffix('').with_suffix('.json')
         if os.path.lexists(archive) or os.path.lexists(manifest):
@@ -767,7 +808,7 @@ class Job(object):
         else:
             missing = required-set(files)
             if missing: raise ValueError(f'Cannot store {self.name!r}. Missing computation file {min(missing)!r}')
-            compress_files(archive, files, metadata=metadata, debug=debug)
+            compress_files(archive, files, metadata=metadata, keep_files=keep_files, debug=debug)
 
         # State links can keep the Computations reachable even after the Job list is cleared.
         computations = set(self.computations)
@@ -796,9 +837,9 @@ class Job(object):
             raise ValueError(f'Save Job {self.name!r} as stored before removing its loose files')
         verify_file_archive(self._archive_path(), remove_files=True, debug=debug)
 
-###############################
-### Create Computations Set ###
-###############################
+    ###############################
+    ### Create Computations Set ###
+    ###############################
     def set_computations_from_setup(self, qc_data: object, debug: int=0):
         """Creates computations required by the Job setup while skipping stored Jobs."""
 
@@ -904,9 +945,9 @@ class Job(object):
 
         else: raise ValueError(f"SET COMPUTATIONS FROM SETUP: Unknown job_setup {self.job_setup!r}")
 
-###############################
-## Continuation Computations ##
-###############################
+    ###############################
+    ## Continuation Computations ##
+    ###############################
     def continue_minimum_search(self, comp: object, debug: int=0) -> str:
         """Evaluates the matching frequency result after a completed minimum-search optimization.
 
@@ -1157,9 +1198,9 @@ class Job(object):
         if typ != "rep_opt": comp.has_update = True
         return new_comp
 
-####################
-### Registration ###
-####################
+    ####################
+    ### Registration ###
+    ####################
     def register(self, debug: int=0):
         """Registers available Computation outputs and evaluates Job completion and convergence.
 

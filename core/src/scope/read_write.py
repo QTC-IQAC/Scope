@@ -180,7 +180,7 @@ def load_environment(name: str):
 ##############
 ## Archives ##
 ##############
-def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], metadata: dict | None=None, *, overwrite: bool=False, remove_files: bool=False, debug: int=0) -> str:
+def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], metadata: dict | None=None, *, overwrite: bool=False, remove_files: bool=False, keep_files: Iterable[str]=(), debug: int=0) -> str:
     """
     Creates a verified .tar.gz archive and a matching JSON manifest.
 
@@ -190,6 +190,7 @@ def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], m
         metadata (dict | None): Additional data to include in the manifest.
         overwrite (bool): Replaces an existing archive and manifest when True.
         remove_files (bool): Removes matching loose files after the archive and manifest are in place.
+        keep_files (iterable[str]): Archived filenames that also remain on disk when removing loose files.
         debug (int): Verbosity level.
 
     Returns:
@@ -205,6 +206,9 @@ def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], m
     if not isinstance(remove_files, bool): raise TypeError("remove_files must be True or False")
     if not archive_path.name.endswith(".tar.gz") or not filenames:
         raise ValueError("Expected a .tar.gz path and at least one file to compress")
+    keep_files = sorted(set(keep_files))
+    if set(keep_files).difference(filenames):
+        raise ValueError("Files kept on disk must also be included in the archive")
     if not overwrite and (os.path.lexists(archive_path) or os.path.lexists(manifest_path)):
         raise FileExistsError(f"Archive or manifest already exists for {archive_path}")
 
@@ -227,7 +231,9 @@ def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], m
                     tar.addfile(member, content)
                 file_records[name] = {"size": member.size, "sha256": digest}
         _check_archive_members(staged_archive, file_records)
-        save_json({"files": file_records, "metadata": metadata or {}}, staged_manifest)
+        manifest = {"files": file_records, "metadata": metadata or {}}
+        if keep_files: manifest["keep_files"] = keep_files
+        save_json(manifest, staged_manifest)
 
         # Keep the previous archive available for rollback while installing the pair.
         lock_path = archive_path.with_name(archive_path.name + ".lock")
@@ -243,7 +249,7 @@ def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], m
                 if os.path.lexists(previous_archive): os.replace(previous_archive, archive_path)
                 else:                                archive_path.unlink()
                 raise
-            if remove_files: _remove_loose_files(directory, file_records, debug=debug)
+            if remove_files: _remove_loose_files(directory, file_records, keep_files=keep_files, debug=debug)
         finally:
             lock_path.rmdir()
 
@@ -399,7 +405,7 @@ def _check_archive_members(archive_path: os.PathLike[str], file_records: dict, s
         raise ValueError(f"Missing archive member in {archive_path}: {min(remaining)!r}")
 
 ######
-def _remove_loose_files(directory, file_records: dict, debug: int=0) -> None:
+def _remove_loose_files(directory, file_records: dict, *, keep_files: Iterable[str]=(), debug: int=0) -> None:
     """
     Frees disk space by deleting original files after they have been archived.
 
@@ -413,12 +419,15 @@ def _remove_loose_files(directory, file_records: dict, debug: int=0) -> None:
     Parameters:
         directory (Path): Absolute path to the original files' directory, with symbolic links already resolved.
         file_records (dict): Sizes and SHA-256 checksums from a verified archive, keyed by relative filename.
+        keep_files (iterable[str]): Archived filenames whose loose copies are retained.
         debug (int): Verbosity level.
     """
     import hashlib
 
+    keep_files = set(keep_files)
     nremoved = 0
     for name, record in file_records.items():
+        if name in keep_files: continue
         try:
             path = _archive_member_path(directory, name)
             if not path.exists(): continue
@@ -471,7 +480,7 @@ def verify_file_archive(archive_path: str | os.PathLike[str], required_files: It
         archive_path (str | PathLike): Path to the .tar.gz file.
         required_files (iterable[str]): Names that must be archived, relative to the archive directory.
             Any loose copies of these files are checked against the manifest.
-        remove_files (bool): Removes matching loose files after verification when True.
+        remove_files (bool): Removes matching loose files after verification, respecting the manifest's keep_files list.
         debug (int): Verbosity level.
     """
     from pathlib import Path
@@ -494,7 +503,11 @@ def verify_file_archive(archive_path: str | os.PathLike[str], required_files: It
             if path.exists() and not _matches_archived_file(path, file_records[name]):
                 raise ValueError(f"Loose file differs from its archived copy: {path}")
         _check_archive_members(archive_path, file_records)
-        if remove_files: _remove_loose_files(directory, file_records, debug=debug)
+        if remove_files:
+            keep_files = manifest.get("keep_files", [])
+            if not isinstance(keep_files, list) or set(keep_files).difference(file_records):
+                raise ValueError(f"Invalid list of files to retain in {manifest_path}")
+            _remove_loose_files(directory, file_records, keep_files=keep_files, debug=debug)
     except (TarError, EOFError, KeyError, TypeError) as exc:
         raise ValueError(f"Cannot verify archive {archive_path}: {exc}") from exc
     finally:
