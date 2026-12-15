@@ -222,6 +222,7 @@ def check_job_data(data: object, debug: int=0) -> None:
         - scf_recovery: nonempty SCF strategy name for run_task_v2(), defaulting to 'standard'. Accepts legacy 'recovery' when 'scf_recovery' is absent.
         - opt_recovery: nonempty Optimization recovery strategy for run_task_v2(), defaulting to 'standard'.
         - save_wf: False, None, True, 'job' or 'workflow'; string aliases 'none', 'false' and 'true' are also accepted, ignoring case and surrounding spaces.
+          For findiff array Jobs, selecting 'job' works slightly different. It saves the checkpoint of the reference SCF, and uses it to initialize the displaced SCFs.
         - job_setup: 'regular', 'rep_opt', 'findiff' or 'find_minimum'.
         - max_steps: positive integer for 'rep_opt' or 'find_minimum'.
         - findiff_displacement: finite positive number for 'findiff', in findiff_units.

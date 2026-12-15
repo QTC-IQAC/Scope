@@ -9,6 +9,7 @@ from scope.operations.dicts_and_lists import where_in_array
 from scope.other               import get_metal_idxs, get_metal_species
 from scope.elementdata         import ElementData 
 elemdatabase = ElementData()
+
 QE_PP_RELEASES_URL = "https://github.com/QTC-IQAC/Scope/releases/tag/PP_Libraries"
 
 #######################
@@ -300,22 +301,16 @@ def gen_qe_input(comp: object, debug: int=0):
                 shell = elemdatabase.elementperiod[element] - (1 if block == 'd' else 2)
                 print(f"U {qe_labels[element,spin]}-{shell}{block} {comp.qc_data.uterm}", file=inp)
 
-###################################################
+#############################
+## Submission Files (.sub) ##
+#############################
 def gen_qe_subfile(comp: object, queue: object, module: str, procs: int=1, exe: str="pw.x", version: float=7.0, launcher: str=None, debug: int=0):
-    """Generates a QE script with isolated scratch and optional evolving wf storage.
+    """Writes the scheduler script for one prepared QE Computation.
 
-    save_wf='job' (also True) reuses data only for continuations. 'workflow'
-    allows reuse from the first computation of every participating Job. The
-    shared path is checked at runtime; unavailable/incomplete data leaves the
-    atomic guess unchanged. Job requisites must enforce execution order.
-    Scheduler stdout/stderr use absolute paths in the computation folder.
-    Removes the computation's scratch directory after output and wf copying;
-    retains it and reports its path if either copy fails.
-    SLURM requests a USR1 warning 10-60 seconds before the time limit. SGE
-    requests h_rt in HH:MM:SS and uses -notify/USR2, or s_rt/USR1 when a
-    soft limit is configured. Copying depends on the queue's notify interval.
-    Warnings and TERM/INT return partial results and exit with code 124.
-    SIGKILL cannot be handled.
+    Runs in isolated scratch and returns the output and any requested checkpoint
+    to the computation directory. Reuses an available checkpoint for Job
+    continuations or for any run with workflow storage. Keeps scratch if
+    returning results fails.
     """
     import shlex
     wf_prepare, wf_store = gen_qe_wf_blocks(comp, debug=debug)
@@ -333,25 +328,22 @@ def gen_qe_subfile(comp: object, queue: object, module: str, procs: int=1, exe: 
     os.chmod(comp.sub_path, 0o777)
 
 
-def gen_qe_array_subfile(computations: list, sub_path: str, job_name: str, queue: object, module: str, procs: int=1, exe: str='pw.x', launcher: str=None, debug: int=0) -> range:
+def gen_qe_array_subfile(computations: list, sub_path: str, job_name: str, queue: object, module: str, procs: int=1, exe: str='pw.x', launcher: str=None, *, reference_wf: str | None=None, debug: int=0) -> range:
     """Writes one Slurm or SGE array script for prepared QE Computations from the same Job.
 
-    Each element uses the requested resources and its own input, output and
-    scratch. The Job's wavefunction policy applies to each Computation.
+    Each element uses its own prepared input, output and scratch directory.
+    When reference_wf is provided, an array containing the reference SCF
+    saves to that path. An array of displaced SCFs uses it to initialize
+    each SCF in scratch. Reference and displaced SCFs use separate arrays.
+    Their prepared inputs must use the checkpoint prefix.
 
     Returns:
         range: Task indices in Computation order, starting at zero for Slurm
             and one for SGE.
     """
-    import shlex
-    from textwrap import indent
     scheduler = queue._environment.scheduler
     if scheduler not in ['slurm','sge']: raise ValueError('GEN_QE_ARRAY_SUBFILE: Slurm or SGE is required')
-    if not computations: raise ValueError('GEN_QE_ARRAY_SUBFILE: At least one Computation is required')
-    job = computations[0]._job
-    jobdir = os.path.abspath(computations[0].path)
-    if any(comp._job is not job or comp.software != 'qe' or os.path.abspath(comp.path) != jobdir for comp in computations):
-        raise ValueError('GEN_QE_ARRAY_SUBFILE: All elements must be QE Computations from the same Job and directory')
+    jobdir, saves_reference = _validate_qe_array(computations, reference_wf)
 
     if scheduler == 'sge':
         task_ids = range(1,len(computations)+1)
@@ -368,28 +360,62 @@ def gen_qe_array_subfile(computations: list, sub_path: str, job_name: str, queue
     stderr_path = os.path.join(jobdir,job_name+log_suffix+'.stderr')
     launch_command = _qe_launch_command(scheduler, launcher, exe, procs)
 
-    save_wf = getattr(job.job_data,'save_wf',False)
-    wf_prepare, wf_store = '', ''
-    if save_wf:
-        wf_prepare, wf_store = _gen_qe_wf_shell_blocks('"$wf_path"', '"$input_name"', '"${wf_path##*/}"', '"${wf_path%/*}"', debug=debug)
-        wf_prepare = f'if [[ "$reuse_wf" == 1 ]]; then\n{indent(wf_prepare.strip(),"    ")}\nfi'
+    save_wf = getattr(computations[0]._job.job_data,'save_wf',False)
+    wf_prepare, wf_store = _gen_qe_array_wf_blocks(save_wf, reference_wf, saves_reference, debug=debug)
 
     if debug > 0: print(f'GEN_QE_ARRAY_SUBFILE: Writing {len(computations)} elements to {sub_path}')
     with open(sub_path, 'w') as sub:
         warning_signal = _write_qe_submission_header(sub, queue, job_name, stdout_path, stderr_path, procs, workdir=jobdir, debug=debug)
         print(array_directive, file=sub)
-        print('\n# Select the QE input and output for this element', file=sub)
-        print(f'case "${{{task_variable}:-}}" in', file=sub)
-        for index, comp in zip(task_ids,computations):
-            selection = f'input_name={shlex.quote(comp.inp_name)}; output_name={shlex.quote(comp.out_name)}'
-            if save_wf: selection += f'; wf_path={shlex.quote(comp.wf_path)}; reuse_wf={int(_reuse_qe_wf(comp,save_wf))}'
-            print(f'    {index}) {selection} ;;', file=sub)
-        print('    *) echo "SCOPE: Missing or invalid job array index" >&2; exit 1 ;;', file=sub)
-        print('esac', file=sub)
-        print(f'echo "SCOPE: Array task ${task_variable} uses $input_name"', file=sub)
+        _write_qe_array_tasks(sub, computations, task_ids, task_variable, save_wf, reference_wf, saves_reference)
         _write_qe_run(sub, queue, module, launch_command, '"$input_name"', '"$output_name"', wf_prepare, wf_store, warning_signal, atomic_output=True)
     os.chmod(sub_path, 0o755)
     return task_ids
+
+
+def _validate_qe_array(computations: list, reference_wf: str | None) -> tuple[str,bool]:
+    """Checks the array members and returns their directory and whether they save the reference."""
+    if not computations: raise ValueError('GEN_QE_ARRAY_SUBFILE: At least one Computation is required')
+    job    = computations[0]._job
+    jobdir = os.path.abspath(computations[0].path)
+    if any(comp._job is not job or comp.software != 'qe' or os.path.abspath(comp.path) != jobdir for comp in computations):
+        raise ValueError('GEN_QE_ARRAY_SUBFILE: All elements must be QE Computations from the same Job and directory')
+    if reference_wf is None: return jobdir, False
+
+    saves_reference = computations[0].keyword == 'ref'
+    if any((comp.keyword == 'ref') != saves_reference for comp in computations):
+        raise ValueError('GEN_QE_ARRAY_SUBFILE: Submit the reference SCF separately from displaced SCFs')
+
+    # QE finds the checkpoint under the prefix in the prepared input.
+    expected_prefix = os.path.splitext(os.path.basename(reference_wf))[0]
+    for comp in computations:
+        prefix = None
+        with open(comp.inp_path) as inp:
+            for line in inp:
+                name, _, value = line.partition('=')
+                if name.strip() == 'prefix':
+                    prefix = value.strip()
+                    break
+        if prefix != f"'{expected_prefix}'":
+            raise ValueError(f"{comp.inp_path} --> Enable overwrite_inputs to use the reference prefix {expected_prefix!r}.")
+    return jobdir, saves_reference
+
+
+def _write_qe_array_tasks(sub, computations: list, task_ids: range, task_variable: str, save_wf: str | bool, reference_wf: str | None, saves_reference: bool) -> None:
+    """Writes the Bash case block that maps scheduler task IDs to QE inputs and outputs."""
+    import shlex
+
+    print('\n# Select the QE input and output for this element', file=sub)
+    if reference_wf is not None: print(f'wf_path={shlex.quote(reference_wf)}', file=sub)
+    print(f'case "${{{task_variable}:-}}" in', file=sub)
+    for index, comp in zip(task_ids,computations):
+        selection = f'input_name={shlex.quote(comp.inp_name)}; output_name={shlex.quote(comp.out_name)}'
+        if reference_wf is None and save_wf: selection += f'; wf_path={shlex.quote(comp.wf_path)}'
+        if saves_reference or (reference_wf is None and save_wf): selection += f'; reuse_wf={int(_reuse_qe_wf(comp,save_wf))}'
+        print(f'    {index}) {selection} ;;', file=sub)
+    print('    *) echo "SCOPE: Missing or invalid job array index" >&2; exit 1 ;;', file=sub)
+    print('esac', file=sub)
+    print(f'echo "SCOPE: Array task ${task_variable} uses $input_name"', file=sub)
 
 
 def _write_qe_submission_header(sub, queue, job_name, stdout_path, stderr_path, procs, workdir: str | None=None, debug: int=0) -> str:
@@ -443,7 +469,7 @@ def _qe_launch_command(scheduler, launcher, exe, procs):
 
 
 def _write_qe_run(sub, queue, module, launch_command, input_arg, output_arg, wf_prepare, wf_store, warning_signal, atomic_output: bool=False):
-    """Writes the QE run and scratch handling, using shell arguments for the input and output."""
+    """Writes the shared QE execution steps from scratch setup through result return."""
     from scope.submission import gen_run_block
 
     # 1) Prepare an isolated directory inside the job scratch, for every QE run.
@@ -459,10 +485,10 @@ def _write_qe_run(sub, queue, module, launch_command, input_arg, output_arg, wf_
     print('echo "SCOPE: Running in $PWD"', file=sub)
     print(f'cp "$JOBDIR"/{input_arg} .', file=sub)
 
-    # 2) Reuse the keyword chain's wf for continuations or workflow-sharing Jobs.
+    # 2) Initialize the scratch input from a saved checkpoint when requested.
     if wf_prepare: print(wf_prepare, file=sub)
 
-    # 3) Run QE. Saved data will be copied even if QE does not converge.
+    # 3) Run QE with the scheduler's time-limit handling.
     print('', file=sub)
     print('# Run QE', file=sub)
     run_command = f'{launch_command} < {input_arg} > {output_arg}'
@@ -471,19 +497,8 @@ def _write_qe_run(sub, queue, module, launch_command, input_arg, output_arg, wf_
     # 4) Preserve the wf. Stop only this copy block on failure, then return the output.
     if wf_store: print(wf_store, file=sub)
 
-    # 5) Return the text output even when preserving the wf failed.
-    print('', file=sub)
-    print('# Return the text output', file=sub)
-    if atomic_output:
-        # A runner may register other elements while this output is being copied.
-        print('staged_output=$(mktemp "$JOBDIR/.scope-output.XXXXXX") || exit 1', file=sub)
-        print(f'if ! cp -p {output_arg} "$staged_output" || ! mv -f -- "$staged_output" "$JOBDIR"/{output_arg}; then', file=sub)
-        print('    rm -f -- "$staged_output"', file=sub)
-    else:
-        print(f'if ! cp -pr {output_arg} "$JOBDIR"; then', file=sub)
-    print('    echo "SCOPE: Output copy failed; scratch retained: $SCRATCHDIR" >&2', file=sub)
-    print('    exit 1', file=sub)
-    print('fi', file=sub)
+    # 5) Return the text output even when checkpoint storage failed.
+    _write_qe_output_copy(sub, output_arg, atomic_output)
     if wf_store:
         print('''if [ "$wf_status" -ne 0 ]; then
     echo "SCOPE: Wavefunction copy failed; scratch retained: $SCRATCHDIR" >&2
@@ -501,84 +516,153 @@ else
 fi''', file=sub)
     print('\nexit "$run_status"', file=sub)
 
-#####################
-## Other Functions ##
-#####################
-def gen_qe_wf_blocks(comp: object, debug: int=0) -> tuple[str, str]:
-    """Returns the wf preparation and storage shell blocks for a QE submission.
 
-    Disabled storage returns two empty strings. Job mode prepares a saved wf
-    only for continuations; workflow mode also prepares it for initial runs.
-    Runtime helpers use the submitting Python environment. Storage stages and
-    checks new data before replacing the previous wf, independently of QE exit status.
-    Pseudopotential copies named in the XML are omitted from persistent storage.
+def _write_qe_output_copy(sub, output_arg: str, atomic_output: bool) -> None:
+    """Writes the commands that return the QE output to the computation directory."""
+    print('\n# Return the text output', file=sub)
+    if atomic_output:
+        # A runner can register another array element while this copy is in progress.
+        print('staged_output=$(mktemp "$JOBDIR/.scope-output.XXXXXX") || exit 1', file=sub)
+        print(f'if ! cp -p {output_arg} "$staged_output" || ! mv -f -- "$staged_output" "$JOBDIR"/{output_arg}; then', file=sub)
+        print('    rm -f -- "$staged_output"', file=sub)
+    else:
+        print(f'if ! cp -pr {output_arg} "$JOBDIR"; then', file=sub)
+    print('    echo "SCOPE: Output copy failed; scratch retained: $SCRATCHDIR" >&2', file=sub)
+    print('    exit 1', file=sub)
+    print('fi', file=sub)
+
+#############################
+## Wavefunction Checkpoint ##
+#############################
+_REFERENCE_OUTPUT_DIGEST_FILENAME = '.scope-reference-output.sha256'
+
+def gen_qe_wf_blocks(comp: object, debug: int=0) -> tuple[str,str]:
+    """Returns the checkpoint initialization and storage commands for a single QE run.
+
+    Each returned string is empty when its operation is disabled. Job storage
+    reuses a checkpoint for continuations. Workflow storage also attempts reuse
+    on the first run. An unavailable checkpoint leaves the atomic guess in use.
     """
     import shlex
-    save_wf = getattr(comp._job.job_data, 'save_wf', False)
+
+    save_wf = getattr(comp._job.job_data,'save_wf',False)
     if not save_wf: return '', ''
-
-    wf_prepare, wf_store = _gen_qe_wf_shell_blocks(shlex.quote(comp.wf_path), shlex.quote(comp.inp_name), shlex.quote(comp.wf_name), shlex.quote(os.path.dirname(comp.wf_path)), debug=debug)
-    return wf_prepare if _reuse_qe_wf(comp,save_wf) else '', wf_store
-
+    wf_arg = shlex.quote(comp.wf_path)
+    prepare = _gen_qe_wf_prepare(wf_arg, shlex.quote(comp.inp_name), debug=debug) if _reuse_qe_wf(comp,save_wf) else ''
+    return prepare, _gen_qe_wf_store(wf_arg, debug=debug)
 
 def _reuse_qe_wf(comp, save_wf):
-    """Checks whether this run reuses a saved wavefunction when storage is enabled."""
+    """Reports whether a run should try its existing checkpoint."""
     return save_wf == 'workflow' or comp.is_update or comp.step > 1 or comp.run_number > 1
 
+def _gen_qe_array_wf_blocks(save_wf: str | bool, reference_wf: str | None, saves_reference: bool, debug: int=0) -> tuple[str,str]:
+    """Selects the checkpoint commands for an ordinary, reference or displaced array."""
+    from textwrap import indent
 
-def _gen_qe_wf_shell_blocks(wf_path, input_arg, wf_name, wf_dir, debug: int=0):
-    """Builds wavefunction preparation and storage with shell-quoted paths or variables."""
+    if reference_wf is not None and not saves_reference:
+        return _gen_qe_wf_prepare('"$wf_path"', '"$input_name"', required=True, debug=debug), ''
+    if reference_wf is None and not save_wf: return '', ''
+
+    # An ordinary array can contain both fresh runs and continuations.
+    prepare = _gen_qe_wf_prepare('"$wf_path"', '"$input_name"', debug=debug)
+    prepare = f'if [[ "$reuse_wf" == 1 ]]; then\n{indent(prepare.strip(),"    ")}\nfi'
+    reference_output = '"$output_name"' if saves_reference else None
+    return prepare, _gen_qe_wf_store('"$wf_path"', reference_output=reference_output, debug=debug)
+
+def _gen_qe_wf_prepare(wf_arg: str, input_arg: str, *, required: bool=False, debug: int=0) -> str:
+    """Builds the Bash command that initializes the scratch input from a checkpoint.
+
+    Arguments are formatted for Bash. A required reference checkpoint stops the run
+    if initialization fails. Optional reuse falls back to the atomic guess.
+    """
     import shlex
     import sys
-    wf_prepare_code = f'import sys; from scope.software.quantum_espresso.qe_input import prepare_qe_wf; prepare_qe_wf(sys.argv[1], sys.argv[2], debug={max(debug - 1,0)})'
-    wf_prepare = f'\n# Prepare the saved wf; keep the atomic guess if unavailable\n{shlex.quote(sys.executable)} -c {shlex.quote(wf_prepare_code)} {wf_path} {input_arg}'
 
-    wf_check_code     = f'import sys; from scope.software.quantum_espresso.qe_input import check_qe_wf; sys.exit(not check_qe_wf(sys.argv[1], debug={max(debug - 1,0)}))'
-    wf_check_command  = f'{shlex.quote(sys.executable)} -c {shlex.quote(wf_check_code)}'
-    wf_remove_code    = f'import sys; from scope.software.quantum_espresso.qe_input import remove_qe_pseudopotentials; remove_qe_pseudopotentials(sys.argv[1], debug={max(debug - 1,0)})'
-    wf_remove_command = f'{shlex.quote(sys.executable)} -c {shlex.quote(wf_remove_code)}'
-    wf_store = f'''
-# Save the wavefunction directory, replacing any previous saved copy
-WF_NAME={wf_name}
-WF_DIR={wf_dir}
-wf_status=0
-if [ -d "$SCRATCHDIR/$WF_NAME" ]; then
-    (
-        set -e  # Stop this block if a file operation fails
-
-        # Copy the new data before touching the previous copy
-        wf_staging=$(mktemp -d "$WF_DIR/.scope-wf.XXXXXX")
-        cp -pr "$SCRATCHDIR/$WF_NAME" "$wf_staging/"
-
-        # Retain the previous wf if the new saved data is incomplete
-        if ! {wf_check_command} "$wf_staging/$WF_NAME"; then
-            rm -rf "$wf_staging"
-            exit 0
-        fi
-
-        # SCOPE supplies pseudopotentials through pseudo_dir; omit local copies
-        {wf_remove_command} "$wf_staging/$WF_NAME"
-
-        # Keep the previous copy until its replacement is installed
-        if [ -e "$WF_DIR/$WF_NAME" ]; then
-            mv "$WF_DIR/$WF_NAME" "$wf_staging/previous"
-        fi
-        mv "$wf_staging/$WF_NAME" "$WF_DIR/$WF_NAME"
-        rm -rf "$wf_staging"
-    )
-    wf_status=$?
-else
-    echo "SCOPE: QE save directory not found: $SCRATCHDIR/$WF_NAME" >&2
+    code = f'import sys; from scope.software.quantum_espresso.qe_input import prepare_qe_wf; prepared = prepare_qe_wf(sys.argv[1], sys.argv[2], debug={max(debug-1,0)})'
+    if required: code += '; sys.exit(not prepared)'
+    command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} {wf_arg} {input_arg}'
+    if not required: return f'\n# Prepare the saved wf; keep the atomic guess if unavailable\n{command}'
+    return f'''\n# Initialize the displaced SCF from the reference checkpoint
+if ! {command}; then
+    echo "SCOPE: Could not initialize from reference wavefunction "{wf_arg} >&2
+    cd "$JOBDIR" && rm -rf -- "$SCRATCHDIR"
+    exit 1
 fi'''
-    return wf_prepare, wf_store
+
+def _gen_qe_wf_store(wf_arg: str, *, reference_output: str | None=None, debug: int=0) -> str:
+    """Builds the Bash command that saves the scratch checkpoint before returning the output."""
+    import shlex
+    import sys
+
+    code = f'import sys; from scope.software.quantum_espresso.qe_input import store_qe_wf; store_qe_wf(sys.argv[1], sys.argv[2], reference_output=sys.argv[3] if len(sys.argv) > 3 else None, debug={max(debug-1,0)})'
+    output_arg = f' {reference_output}' if reference_output is not None else ''
+    return f'''\n# Save the QE checkpoint
+WF_PATH={wf_arg}
+wf_status=0
+{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$SCRATCHDIR/${{WF_PATH##*/}}" "$WF_PATH"{output_arg} || wf_status=$?
+'''
+
+def store_qe_wf(scratch_wf: str, wf_path: str, *, reference_output: str | None=None, debug: int=0) -> bool:
+    """Installs a complete QE checkpoint from scratch in the computation directory.
+
+    Checks a staged copy and removes pseudopotential copies before replacing
+    the previous checkpoint. When reference_output is provided, records its
+    checksum in the checkpoint. Returns False for missing or incomplete data.
+    File operation failures propagate after attempting to restore the previous
+    checkpoint.
+    """
+    import hashlib
+    import shutil
+    import sys
+    from pathlib import Path
+    from tempfile import mkdtemp
+
+    scratch_wf = Path(scratch_wf)
+    if not scratch_wf.is_dir():
+        print(f'SCOPE: QE save directory not found: {scratch_wf}', file=sys.stderr)
+        return False
+
+    destination = Path(wf_path)
+    staging     = Path(mkdtemp(prefix='.scope-wf.', dir=destination.parent))
+    staged_wf   = staging / 'replacement.save'
+    previous_wf = staging / 'previous'
+    installed   = False
+    try:
+        # Validates the replacement before moving the currently available checkpoint.
+        shutil.copytree(scratch_wf, staged_wf, symlinks=True)
+        if not check_qe_wf(str(staged_wf), debug=debug): return False
+        remove_qe_pseudopotentials(str(staged_wf), debug=debug)
+        if reference_output is not None:
+            with open(reference_output, 'rb') as output:
+                digest = hashlib.file_digest(output, 'sha256').hexdigest()
+            (staged_wf / _REFERENCE_OUTPUT_DIGEST_FILENAME).write_text(digest+'\n')
+
+        # Rolls back the move if installing the new directory fails.
+        if os.path.lexists(destination): destination.rename(previous_wf)
+        try:
+            staged_wf.rename(destination)
+        except OSError:
+            if os.path.lexists(previous_wf):
+                try:
+                    previous_wf.rename(destination)
+                except OSError as exc:
+                    raise OSError(f'Could not restore wavefunction to {destination}. Previous copy retained at {previous_wf}.') from exc
+            raise
+        installed = True
+    finally:
+        # Keeps the backup on disk if the filesystem also prevents restoration.
+        if installed or not os.path.lexists(previous_wf): shutil.rmtree(staging)
+
+    if debug > 0: print(f'STORE_QE_WF: saved {destination}')
+    return True
 
 def remove_qe_pseudopotentials(wf_path: str, debug: int=0) -> None:
     """Removes pseudopotential copies named in QE output XML from a staged .save folder.
 
     Only local basenames listed under output/atomic_species are removed, regardless
     of extension. Missing copies are ignored; XML and other files are retained.
-    Call on the staged copy, leaving QE scratch intact. File/XML errors propagate
-    so the submission script retains the previous saved wf if cleanup fails.
+    Called on the staged copy to keep the QE scratch files intact. File and
+    XML errors stop publication before the previous checkpoint is moved.
     """
     from xml.etree import ElementTree
 
@@ -653,21 +737,37 @@ def check_qe_wf(wf_path: str, debug: int=0) -> bool:
         if debug > 0: print(f"CHECK_QE_WF: {exc}")
         return False
 
+def check_qe_reference_wf(wf_path: str, out_path: str, debug: int=0) -> bool:
+    """Checks checkpoint completeness and matches its recorded checksum to the QE output.
+
+    Returns False when the checkpoint or checksum is missing or the output
+    differs. The runner checks SCF convergence separately.
+    """
+    import hashlib
+    from pathlib import Path
+
+    if not check_qe_wf(wf_path, debug=max(debug-1,0)): return False
+    try:
+        expected = (Path(wf_path) / _REFERENCE_OUTPUT_DIGEST_FILENAME).read_bytes().strip()
+        with open(out_path, 'rb') as output:
+            return hashlib.file_digest(output, 'sha256').hexdigest().encode('ascii') == expected
+    except OSError:
+        return False
+
 def prepare_qe_wf(wf_path: str, inp_path: str, debug: int=0) -> bool:
     """Copies a saved QE wf beside a generated scratch input and enables file initialization.
 
-    Returns True only after copying, checking the copy and replacing the scratch
-    input. On failure retains the original input and returns False. Expected input
-    uses the saved directory's prefix, outdir='./', and SCOPE's atomic defaults.
-    Whitespace around assignment signs is allowed and preserved.
-    The persistent wf is read-only; the scratch destination must not already exist.
-    This checks file completeness, not binary contents or calculation compatibility.
+    Expects an input using the checkpoint prefix, outdir='./' and SCOPE's
+    atomic defaults. Copies the checkpoint beside the scratch input and
+    sets startingpot and startingwfc to 'file'. Returns False on failure
+    and preserves the original input. The scratch checkpoint destination
+    must be absent before preparation.
     """
     import shutil
     import tempfile
 
     if not check_qe_wf(wf_path, debug=max(debug - 1,0)):
-        if debug > 0: print(f"PREPARE_QE_WF: no complete saved wf; keeping the atomic guess: {wf_path}")
+        if debug > 0: print(f"PREPARE_QE_WF: no complete saved wavefunction at {wf_path}")
         return False
     inp_path = os.path.abspath(inp_path)
     wf_name  = os.path.basename(os.path.normpath(wf_path))
@@ -679,35 +779,48 @@ def prepare_qe_wf(wf_path: str, inp_path: str, debug: int=0) -> bool:
     copy_started = False
     temporary    = None
     try:
-        with open(inp_path, 'r') as inp: text = inp.read()
-        expected = {'prefix': f"'{os.path.splitext(wf_name)[0]}'", 'outdir': "'./'", 'startingpot': "'atomic'", 'startingwfc': "'atomic+random'"}
-        lines = text.splitlines(keepends=True)
-        settings = {}
-        for idx, line in enumerate(lines):
-            key, separator, value = line.partition('=')
-            key = key.strip()
-            if separator and key in expected:
-                if key in settings or value.strip() != expected[key]: raise ValueError('Input does not use the expected prefix, outdir and atomic defaults')
-                settings[key] = idx
-        if settings.keys() != expected.keys(): raise ValueError('Input does not use the expected prefix, outdir and atomic defaults')
+        # Validates the input before copying the checkpoint into scratch.
+        with open(inp_path, 'r') as inp:
+            text = _qe_input_with_file_guess(inp.read(), os.path.splitext(wf_name)[0])
         copy_started = True
         shutil.copytree(wf_path, target)
         if not check_qe_wf(target, debug=max(debug - 1,0)): raise ValueError('Copied wf is incomplete')
-        for key in ['startingpot', 'startingwfc']: lines[settings[key]] = lines[settings[key]].replace(expected[key], "'file'")
-        text = ''.join(lines)
+
+        # Installs the edited input only after the scratch checkpoint passes validation.
         with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(inp_path), delete=False) as inp:
             temporary = inp.name
             inp.write(text)
         os.replace(temporary, inp_path)
     except (OSError, ValueError) as exc:
         if copy_started: shutil.rmtree(target, ignore_errors=True)
-        if debug > 0: print(f"PREPARE_QE_WF: {exc}; keeping the atomic guess")
+        if debug > 0: print(f"PREPARE_QE_WF: {exc}")
         return False
     finally:
         if temporary is not None and os.path.isfile(temporary): os.remove(temporary)
     if debug > 0: print(f"PREPARE_QE_WF: initialized from {wf_path}")
     return True
 
+def _qe_input_with_file_guess(text: str, prefix: str) -> str:
+    """Rewrites a SCOPE-generated input to read the density and orbitals from scratch."""
+    expected = {'prefix': f"'{prefix}'", 'outdir': "'./'", 'startingpot': "'atomic'", 'startingwfc': "'atomic+random'"}
+    lines = text.splitlines(keepends=True)
+    settings = {}
+    error = 'Input does not use the expected prefix, outdir and atomic defaults'
+    for index, line in enumerate(lines):
+        key, separator, value = line.partition('=')
+        key = key.strip()
+        if separator and key in expected:
+            if key in settings or value.strip() != expected[key]: raise ValueError(error)
+            settings[key] = index
+    if settings.keys() != expected.keys(): raise ValueError(error)
+    for key in ['startingpot','startingwfc']:
+        index = settings[key]
+        lines[index] = lines[index].replace(expected[key], "'file'")
+    return ''.join(lines)
+
+#####################
+## Other Functions ##
+#####################
 def get_label_spin_pairs(source: object, debug: int=0):
     if not hasattr(source,"atoms"): source.set_atoms(debug=debug)
     pairs = []
@@ -749,7 +862,7 @@ def get_pp(elem: str, path: str):
     return pp_name, cutoff_wfc, cutoff_rho
 
 ################
-### Check QE ###
+### QE Setup ###
 ################
 def check_qe_launcher(module: str, scheduler: str='slurm', debug: int=0) -> dict:
     """Inspects QE's executable, MPI libraries, and possible external launchers.

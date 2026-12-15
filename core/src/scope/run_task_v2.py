@@ -190,13 +190,18 @@ def run_task_v2(sys_path: str, inp_paths: list, global_env: str | object, handle
             if debug > 0: jobs_evaluated.add(job)
 
             # 5.4) Submits the collected finite-difference Computations.
+            reference_wf = None
+            if array_computations and getattr(job.job_data,'save_wf',False) in (True,'job'):
+                reference_wf = job.get_wf_path(keyword='ref')
+                array_computations, message = select_findiff_array_members(job, array_computations, reference_wf, debug=debug)
+                report += message
             if is_findiff and debug > 0:
                 registered = sum(comp.isregistered and comp not in registered_before for comp in job.computations)
                 retries    = len(job.computations)-initial_attempts
                 ready      = None if array_computations is None else len(array_computations)
                 print_findiff_summary(job, registered, retries, ready, active_findiff)
             if array_computations:
-                report += submit_findiff_arrays(job, array_computations, global_env, options, active_jobs, debug=debug)
+                report += submit_findiff_arrays(job, array_computations, global_env, options, active_jobs, reference_wf=reference_wf, debug=debug)
             elif is_findiff and job.isgood and job.isfinished and active_findiff == 0:
                 if show_progress: print(f'    Archiving files for {len(job.computations):,} computation attempts. This may take a while.', flush=True)
                 try:
@@ -271,7 +276,41 @@ def print_findiff_capacity(environment: object, active_jobs: int, active_cores: 
 ########################
 ## Special Submission ##
 ########################
-def submit_findiff_arrays(job: object, computations: list, environment: object, options: object, active_jobs: dict, debug: int=0) -> str:
+def select_findiff_array_members(job: object, computations: list, reference_wf: str, debug: int=0) -> tuple[list,str]:
+    """Releases displaced SCFs once the current reference has a usable checkpoint."""
+    from copy import deepcopy
+    from scope.software.quantum_espresso.qe_input import check_qe_reference_wf
+
+    reference = max((comp for comp in job.computations if comp.keyword == 'ref'), key=lambda comp: (comp.step,comp.run_number))
+    if reference in computations:
+        if debug > 0: print('    Submitting the reference SCF before the displaced SCFs.')
+        return [reference], ''
+
+    # Waits for the reference SCF, including any continuation created by recovery.
+    finished = not reference.has_update and reference.isregistered and reference.isfinished and reference.isgood and reference.input_exists and reference.output_exists
+    if not finished or getattr(reference,'forces',None) is None or getattr(reference,'energy',None) is None:
+        if debug > 0: print('    Waiting for a converged reference SCF before submitting displaced SCFs.')
+        return [], ''
+
+    if check_qe_reference_wf(reference_wf, reference.out_path, debug=max(debug-1,0)):
+        return computations, ''
+
+    # When enabling reuse on existing results, collect a checkpoint in a new run.
+    origin = 'findiff_reference_wf'
+    if any(comp.keyword == 'ref' and getattr(comp,'origin',None) == origin for comp in job.computations):
+        return [], f'{reference.out_path} --> No usable wavefunction was saved by this reference SCF. The displaced SCFs are waiting for its checkpoint.\n'
+    ref_with_wf = job.add_computation(deepcopy(reference.qc_data), reference.step, reference.path, comp_keyword='ref', is_update=True)
+    ref_with_wf.origin = origin
+    ref_with_wf.set_paths()
+    reference.has_update = True
+    job.isregistered = False
+    job._workflow.isregistered = False
+    job._workflow._branch._system.should_save = True
+    if debug > 0: print('    Submitting a new reference SCF to save its wavefunction.')
+    return [ref_with_wf], ''
+
+
+def submit_findiff_arrays(job: object, computations: list, environment: object, options: object, active_jobs: dict, *, reference_wf: str | None=None, debug: int=0) -> str:
     """Prepares and submits eligible finite-difference SCFs in job arrays.
 
     Limits each array by the task setting and the cluster's array limit.
@@ -312,11 +351,18 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
         if queue is None: return f'{job.path} --> No available partition for the findiff array.\n'
         for comp in members:
             comp.add_submission_init(nprocs=procs, queue=queue)
+            if reference_wf is not None:
+                comp.wf_path = reference_wf
+                comp.wf_name = os.path.basename(reference_wf)
             comp.prepare_input(overwrite=options.overwrite_inputs, debug=debug if debug > 1 else 0)
 
         descriptor, sub_path = mkstemp(prefix=f'{job_name}.array-',suffix='.sub',dir=job.path)
         os.close(descriptor)
-        task_ids = gen_qe_array_subfile(members, sub_path, job_name, queue, module=environment.qe_module, procs=procs, launcher=getattr(environment,'qe_launcher',None), debug=debug)
+        try:
+            task_ids = gen_qe_array_subfile(members, sub_path, job_name, queue, module=environment.qe_module, procs=procs, launcher=getattr(environment,'qe_launcher',None), reference_wf=reference_wf, debug=debug)
+        except ValueError as exc:
+            os.remove(sub_path)
+            return f'{exc}\n'
         try:
             array_id = submit_job_array(sub_path, environment)
         except RuntimeError as exc:
