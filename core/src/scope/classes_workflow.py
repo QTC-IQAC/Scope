@@ -878,55 +878,8 @@ class Job(object):
         ## 3- Setup for finite Differences
         #####################
         elif self.job_setup == "findiff":
-            from scope.findiff import findiff_displacements
-            # Limits the finite difference to periodic QE SCF jobs with a cell source.
-            if qc_data.software != 'qe' or qc_data.comp_type != 'scf' or self.source.object_type != 'cell': 
-                raise ValueError("FINDIFF: Use a periodic source with software=qe and comp_type=scf")
-
-            # Finds the fixed geometry and cell used for the reference and all displacements.
-            found, initial_state = find_state(self.source, self.istate)
-            if not found or not hasattr(initial_state,'coord') or not hasattr(initial_state,'cell_vector'): 
-                raise ValueError("FINDIFF: Reference State requires coordinates and cell vectors")
-
-            # Defines and takes default parameters for the job, in case they are not specified in the input. 
-            step  = getattr(self.job_data,'findiff_displacement',0.01)
-            units = getattr(self.job_data,'findiff_units','bohr')
-
-            # Creates the displacements and assigns them a name.
-            geoms, names = findiff_displacements(initial_state.coord, step, units)
-            geoms.append(np.array(initial_state.coord,dtype=float,copy=True))
-            names.append('ref')
-            prefix = f"findiff_{self._workflow._branch.name}_{self._workflow.name}_{self.name}"
-            state_names = [prefix+'_ref' if name == 'ref' else prefix+name for name in names]
-            if self.istate == self.fstate and self.istate in state_names:
-                raise ValueError(f"FINDIFF: Shared State {self.istate!r} is reserved for an SCF of this Job")
-            os.makedirs(self.path, exist_ok=True)
-            for geo, keyword, state_name in zip(geoms, names, state_names):
-                exists, displ_state = find_state(self.source, state_name)
-                if exists:
-                    condition1 = list(displ_state.labels) == list(initial_state.labels)                              # Checks that the labels are the same
-                    condition2 = np.allclose(displ_state.coord, geo, rtol=0, atol=1e-12)                             # Checks that the coordinates are the same
-                    condition3 = np.allclose(displ_state.cell_vector, initial_state.cell_vector, rtol=0, atol=1e-12) # Checks that the cell vectors are the same
-                    matches = condition1 and condition2 and condition3
-                    if not matches: raise ValueError("FINDIFF: Reference geometry or step changed; use a new Job for a new batch of displacements")
-                else:
-                    displ_state = self.source.add_state(state_name)
-                    displ_state.set_geometry(list(initial_state.labels), geo)
-                    displ_state.set_cell(deepcopy(initial_state.cell_vector), deepcopy(initial_state.cell_param))
-                    self._workflow._branch._system.should_save = True
-
-                # Each SCF reads and writes its own State, including the undisplaced reference SCF.
-                exists, new_comp = self.find_computation(keyword=keyword)
-                if not exists:
-                    displaced_qc = deepcopy(qc_data)
-                    displaced_qc._mod_attr('istate', state_name)
-                    displaced_qc._mod_attr('fstate', state_name)
-                    displaced_qc._mod_attr('print_forces', True)
-                    new_comp = self.add_computation(displaced_qc, 1, self.path, comp_keyword=keyword, is_update=False, debug=max(debug-1,0))
-                    new_comp.set_name()
-                    new_comp.set_paths()
-                    self._workflow._branch._system.should_save = True
-            if debug > 0: print(f"FINDIFF: {len(names)-1} displacements and reference SCF; one-sided step {step:g} {units}")
+            from scope.findiff import setup_findiff_computations
+            setup_findiff_computations(self, qc_data, debug=debug)
 
         #####################
         ## 4- Setup for repetitive optimizations (rep_opt): consecutive opt jobs until energy is stable

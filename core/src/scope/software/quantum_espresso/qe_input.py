@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 import os
 import numpy as np
-from scope.classes_state       import find_state
-from scope.classes_environment import set_user
 from scope.classes_input       import check_qc_data
+from scope.classes_state       import find_state
 from scope.constants           import bohr2angs
-from scope.operations.dicts_and_lists import where_in_array
 from scope.other               import get_metal_idxs, get_metal_species
 from scope.elementdata         import ElementData 
 elemdatabase = ElementData()
@@ -13,20 +11,22 @@ elemdatabase = ElementData()
 QE_PP_RELEASES_URL = "https://github.com/QTC-IQAC/Scope/releases/tag/PP_Libraries"
 
 #######################
-def gen_qe_input(comp: object, debug: int=0):
+def gen_qe_input(comp: object, *, input_state: object | None=None, debug: int=0):
     """Writes a Quantum ESPRESSO pw.x input file for an isolated molecule or a periodic cell.
 
     Uses comp.qc_data to configure the electronic calculation and any ionic or
     cell relaxation. Selects pseudopotentials and determines plane-wave cutoffs
     using the requested pseudopotential library.
 
-    The State named by comp.qc_data.istate supplies the atomic coordinates in Å.
+    Uses the supplied State or finds the State named in comp.qc_data.istate.
+    The State supplies the atomic coordinates in Å.
     Each atom's element and its spin assignment in comp.source define its QE
     species. Periodic cells use the State's lattice vectors. Isolated molecules
     use a cubic box with edge length comp.qc_data.cubeside in Bohr.
 
     Parameters:
         comp (Computation): Supplies the source, QC settings and destination comp.inp_path.
+        input_state (State | None): Supplies the geometry directly. Required when the Computation has no named initial State.
         debug (int): Prints input-generation details at 1 and adds species and spin information at 2 or higher.
 
     Returns:
@@ -37,11 +37,14 @@ def gen_qe_input(comp: object, debug: int=0):
     ### INITIAL CHECKS ###
     ######################
     ## 1-Verify Information in initial state
-    assert hasattr(comp.qc_data,"istate"), f"istate = {comp.qc_data.istate} not found in comp.qc_data"
-    exists, istate = find_state(comp.source, comp.qc_data.istate)
-    assert exists,                         f"istate = {comp.qc_data.istate} does not exist"
-    assert hasattr(istate,"labels"),       f"istate = {comp.qc_data.istate} doesn't have labels"
-    assert hasattr(istate,"coord"),        f"istate = {comp.qc_data.istate} doesn't have coordinates"
+    istate = input_state
+    if istate is None:
+        name = getattr(comp.qc_data,'istate',None)
+        if name is None: raise ValueError('GEN_QE_INPUT: This Computation requires an explicit input_state')
+        exists, istate = find_state(comp.source, name)
+        assert exists, f"istate = {name} does not exist"
+    assert hasattr(istate,"labels"), f"istate = {istate.name} doesn't have labels"
+    assert hasattr(istate,"coord"),  f"istate = {istate.name} doesn't have coordinates"
 
     ## 2-Cell or Molecule?
     if   comp.source.object_type == "cell":   system_type = "cell"

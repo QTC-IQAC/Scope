@@ -106,16 +106,17 @@ def reg_frequencies(comp: object, witheigen: bool=False, debug: int=0):
 
 ###########################################
 def reg_energy(comp: object, debug: int=0):
-    """Registers electronic results on the Computation and its final State.
+    """Registers electronic results on the Computation and any assigned final State.
 
     Stores the electronic energy in Hartree and records SCF convergence in
     comp.isgood. When requested, stores atomic forces in Hartree/Bohr for
     Gaussian or Ry/Bohr for Quantum ESPRESSO.
     Creates or updates the State named by comp.qc_data.fstate and links it to
-    the Computation. For a single-point SCF, a State without coordinates also
+    the Computation. With fstate=None, stores results on the Computation alone.
+    For a single-point SCF, an assigned final State without coordinates also
     receives the geometry at which the energy was evaluated.
 
-    Returns True when an energy or forces were stored on the State. Returns
+    Returns True when an energy or forces were stored. Returns
     False when neither is available or the required geometry cannot be registered.
     """
 
@@ -136,6 +137,10 @@ def reg_energy(comp: object, debug: int=0):
         comp.forces = forces  # Keep this attempt's forces independent of State updates.
 
     if energy is None and forces is None: return False
+
+    # When no final State was assigned, storing the results on the Computation (comp) completes registration.
+    # The SCF convergence status is recorded separately in comp.isgood.
+    if comp.qc_data.fstate is None: return True
 
     ## 3- A final State without coordinates needs the geometry at which the SCF energy was calculated.
     exists, fstate = comp.source.find_state(comp.qc_data.fstate, debug=debug)

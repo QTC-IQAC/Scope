@@ -7,6 +7,209 @@ from scope import constants
 import numpy as np
 
 
+def _displacement_points(natoms: int):
+    """Yields the keyword, atom, axis and sign for each central-difference point."""
+    for atom in range(natoms):
+        for axis in range(3):
+            # The Hessian uses each positive point and the negative point immediately after it.
+            yield f'_{atom}_{axis}_pos', atom, axis, 1
+            yield f'_{atom}_{axis}_neg', atom, axis, -1
+
+
+def _check_findiff_reference(job, state, step: float, units: str):
+    """Checks that the State and step still match the Job's original geometry."""
+    previous = getattr(job, '_findiff_reference', None)
+    if previous is None: return
+
+    # Pending points and retries must use the same atom order, cell and step as earlier points.
+    labels, coord, cell, old_step, old_units = previous
+    matches = tuple(state.labels) == labels and np.shape(state.coord) == coord.shape and np.shape(state.cell_vector) == cell.shape
+    if matches:
+        matches = np.allclose(state.coord, coord, rtol=0, atol=1e-12) and np.allclose(state.cell_vector, cell, rtol=0, atol=1e-12)
+    if not matches or (step, units) != (old_step, old_units):
+        raise ValueError('FINDIFF: Reference geometry or step changed; use a new Job for a new batch of displacements')
+
+
+def prepare_findiff_input(comp, overwrite: bool=False, debug: int=0) -> str:
+    """Writes or reuses the QE input for a finite-difference Computation.
+
+    Builds the input State for this point only when writing the file. Returns
+    the path to the input file, keeping any existing input unless overwrite=True.
+    """
+    from scope.software.quantum_espresso.qe_input import gen_qe_input
+
+    comp.check_files()
+    if comp.input_exists and not overwrite: return comp.inp_path
+    gen_qe_input(comp, input_state=get_findiff_input_state(comp), debug=debug)
+    return comp.inp_path
+
+
+def get_findiff_input_state(comp):
+    """Returns the State needed to write one finite-difference SCF input.
+
+    Returns the stored State for the reference SCF. For a displaced SCF, uses
+    the atom, axis and sign in the Computation's keyword to build a temporary
+    State from the Job's reference geometry and cell.
+    """
+    from scope.classes_state import State
+
+    job = comp._job
+    state_name = comp.qc_data.istate if comp.keyword == 'ref' else job.istate
+    found, reference = job.source.find_state(state_name)
+    if not found or not hasattr(reference,'coord') or not hasattr(reference,'cell_vector'):
+        raise ValueError(f'FINDIFF: State {state_name!r} requires coordinates and cell vectors')
+
+    step  = getattr(job.job_data, 'findiff_displacement', 0.01)
+    units = getattr(job.job_data, 'findiff_units', 'bohr')
+    _check_findiff_reference(job, reference, step, units)
+    if comp.keyword == 'ref': return reference
+
+    # For example, _12_1_neg displaces atom 12 along y in the negative direction.
+    _, atom, axis, direction = comp.keyword.split('_')
+    sign = {'pos': 1, 'neg': -1}[direction]
+
+    # Input writing needs only the geometry and cell. The State stays out of source.states.
+    state             = State(comp.source, comp.name)
+    state.labels      = list(reference.labels)
+    state.natoms      = len(state.labels)
+    state.coord       = apply_coord_displacement(reference.coord, int(atom), int(axis), sign*step, units)
+    state.cell_vector = reference.cell_vector
+    return state
+
+
+def setup_findiff_computations(job, qc_data, debug: int=0):
+    """Creates the reference SCF and the paired displaced SCFs for a fixed cell.
+
+    Displaced attempts get their geometry during input preparation and store
+    their SCF results on the Computation. The reference SCF has a separate
+    result State so it can also register on a Job with a shared initial and
+    final State.
+    """
+    import os
+    from copy import deepcopy
+
+    # 1) Checks the calculation type, reference geometry and displacement settings.
+    if qc_data.software != 'qe' or qc_data.comp_type != 'scf' or job.source.object_type != 'cell':
+        raise ValueError('FINDIFF: Use a periodic source with software=qe and comp_type=scf')
+    found, reference = job.source.find_state(job.istate)
+    if not found or not hasattr(reference, 'coord') or not hasattr(reference, 'cell_vector'):
+        raise ValueError('FINDIFF: Reference State requires coordinates and cell vectors')
+
+    step  = getattr(job.job_data, 'findiff_displacement', 0.01)
+    units = getattr(job.job_data, 'findiff_units', 'bohr')
+    coord = np.asarray(reference.coord)
+    cell  = np.asarray(reference.cell_vector)
+    if coord.shape != (len(reference.labels),3) or not coord.size or np.iscomplexobj(coord) or not np.all(np.isfinite(coord)):
+        raise ValueError('FINDIFF: Reference coordinates must be finite Cartesian coordinates')
+    if cell.shape != (3,3) or np.iscomplexobj(cell) or not np.all(np.isfinite(cell)):
+        raise ValueError('FINDIFF: Reference cell must contain three finite lattice vectors')
+    if not np.isfinite(step) or step <= 0 or units not in ['bohr','angstrom']:
+        raise ValueError('FINDIFF: Displacement must be a positive distance in bohr or angstrom')
+    _check_findiff_reference(job, reference, step, units)
+
+    prefix = f'findiff_{job._workflow._branch.name}_{job._workflow.name}_{job.name}'
+    points = {keyword: (atom, axis, sign) for keyword, atom, axis, sign in _displacement_points(len(reference.labels))}
+    ref_name = prefix+'_ref'
+    if job.istate == ref_name or (job.istate.startswith(prefix) and job.istate[len(prefix):] in points):
+        raise ValueError(f'FINDIFF: Initial State {job.istate!r} is reserved for an SCF of this Job')
+
+    # 2) Identifies older attempts with a named input State.
+    states = {state.name: state for state in job.source.states}
+    old_attempts = []
+    old_states = {}
+    existing = {comp.keyword for comp in job.computations}
+    for comp in job.computations:
+        if comp.keyword not in points: continue
+        old_name = prefix+comp.keyword
+        state_names = (comp.qc_data.istate, comp.qc_data.fstate)
+        if state_names == (old_name, old_name):
+            old_attempts.append(comp)
+            if old_name in states: old_states[comp.keyword] = states[old_name]
+        elif comp.qc_data.istate is not None and comp.qc_data.fstate is None:
+            old_attempts.append(comp)
+
+    # Validate old generated geometries before releasing them or creating new inputs.
+    for keyword, state in old_states.items():
+        atom, axis, sign = points[keyword]
+        expected = apply_coord_displacement(coord, atom, axis, sign*step, units)
+        if list(state.labels) != list(reference.labels) or not np.allclose(state.coord, expected, rtol=0, atol=1e-12) or not np.allclose(state.cell_vector, cell, rtol=0, atol=1e-12):
+            raise ValueError('FINDIFF: Reference geometry or step changed; use a new Job for a new batch of displacements')
+    ref_state = states.get(ref_name)
+    if ref_state is not None:
+        if list(ref_state.labels) != list(reference.labels) or not np.allclose(ref_state.coord, coord, rtol=0, atol=1e-12) or not np.allclose(ref_state.cell_vector, cell, rtol=0, atol=1e-12):
+            raise ValueError('FINDIFF: Reference geometry or step changed; use a new Job for a new batch of displacements')
+
+    os.makedirs(job.path, exist_ok=True)
+    system = job._workflow._branch._system
+    if getattr(job, '_findiff_reference', None) is None:
+        # Copies the original geometry so later edits to the reference State can be detected.
+        job._findiff_reference = (tuple(reference.labels), coord.copy(), cell.copy(), step, units)
+        system.should_save = True
+    if old_attempts:
+        # Redirects existing attempts while keeping their run numbers and results.
+        for comp in old_attempts:
+            comp.qc_data._mod_attr('istate', None)
+            comp.qc_data._mod_attr('fstate', None)
+        _release_findiff_states(job, old_states.values())
+        system.should_save = True
+
+    # 3) Keeps the reference SCF results separate from the optimized State's results.
+    if ref_state is None:
+        ref_state = job.source.add_state(ref_name)
+        ref_state.set_geometry(list(reference.labels), coord.copy())
+        ref_state.set_cell(cell.copy(), deepcopy(reference.cell_param))
+        system.should_save = True
+
+    # 4) Adds missing Computations. Displaced points generate their geometry at input time.
+    for keyword in [*points, 'ref']:
+        if keyword in existing: continue
+        point_qc = deepcopy(qc_data)
+        state_name = ref_name if keyword == 'ref' else None
+        point_qc._mod_attr('istate', state_name)
+        point_qc._mod_attr('fstate', state_name)
+        point_qc._mod_attr('print_forces', True)
+        comp = job.add_computation(point_qc, 1, job.path, comp_keyword=keyword, debug=max(debug-1,0))
+        comp.set_name()
+        comp.set_paths()
+        system.should_save = True
+
+    if debug > 0: print(f'FINDIFF: {len(points)} displacements and reference SCF; one-sided step {step:g} {units}')
+
+
+def _release_findiff_states(job, states):
+    """Detaches generated States whose SCF results are retained on their Computations."""
+    if not states: return
+    system = job._workflow._branch._system
+
+    # Checks State names across every Workflow that uses this source.
+    used_names = set()
+    for branch in system.branches:
+        for workflow in branch.workflows:
+            if workflow.source is not job.source: continue
+            for other in workflow.jobs:
+                used_names.update((other.istate, other.fstate))
+                for comp in other.computations:
+                    used_names.update((getattr(comp.qc_data, 'istate', None), getattr(comp.qc_data, 'fstate', None)))
+
+    # A generated State may have been used by another Job or given independent results.
+    removable = set()
+    for state in states:
+        if state.name in used_names or set(state.results)-{'energy'} or hasattr(state, 'VNMs'): continue
+        if any(comp._job is not job for comp in state.computations): continue
+        energy = getattr(state.results.get('energy'), 'value', None)
+        forces = getattr(state, 'forces', None)
+        if energy is not None or forces is not None:
+            if not any(getattr(comp, 'energy', None) == energy and np.array_equal(getattr(comp, 'forces', None), forces) for comp in state.computations):
+                continue
+        removable.add(state)
+    if not removable: return
+    # Clears both sides of each State–Computation link before removing the States.
+    for comp in job.computations:
+        comp.states[:] = [state for state in comp.states if state not in removable]
+    for state in removable: state.computations.clear()
+    job.source.states[:] = [state for state in job.source.states if state not in removable]
+
+
 def apply_coord_displacement(coord, atom: int, axis: int, displacement: float=0.01, units: str='angstrom'):
     """Returns Angstrom coordinates with one zero-based atom/axis displaced.
 
@@ -89,14 +292,9 @@ def findiff_displacements(coord, displacement: float=0.01, units: str='bohr'):
     if units not in ['bohr','angstrom']:
         raise ValueError("FINDIFF_DISPLACEMENTS: units must be 'bohr' or 'angstrom'")
     geoms, names = [], []
-    for atom in range(len(coord)):
-        for axis in range(3):
-            # Positive Displacement
-            geoms.append(apply_coord_displacement(coord, atom, axis, displacement, units))
-            names.append(f'_{atom}_{axis}_pos')
-            # Negative Displacement
-            geoms.append(apply_coord_displacement(coord, atom, axis, -displacement, units))
-            names.append(f'_{atom}_{axis}_neg')
+    for keyword, atom, axis, sign in _displacement_points(len(coord)):
+        geoms.append(apply_coord_displacement(coord, atom, axis, sign*displacement, units))
+        names.append(keyword)
 
     # Returns the 6N displaced geometries and their names
     return geoms, names

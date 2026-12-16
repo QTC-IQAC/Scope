@@ -322,6 +322,7 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
         str: Submission issue, or an empty string after submitting available work.
     """
     from tempfile import mkstemp
+    from scope.findiff import prepare_findiff_input
     from scope.software.quantum_espresso.qe_input import gen_qe_array_subfile
 
     array_size = environment.max_array_size
@@ -354,7 +355,7 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
             if reference_wf is not None:
                 comp.wf_path = reference_wf
                 comp.wf_name = os.path.basename(reference_wf)
-            comp.prepare_input(overwrite=options.overwrite_inputs, debug=debug if debug > 1 else 0)
+            prepare_findiff_input(comp, overwrite=options.overwrite_inputs, debug=debug if debug > 1 else 0)
 
         descriptor, sub_path = mkstemp(prefix=f'{job_name}.array-',suffix='.sub',dir=job.path)
         os.close(descriptor)
@@ -433,7 +434,8 @@ def process_computation(comp: object, inp_path: str, environment: object, option
     if debug > 0 and worked:
         action = 'RUN_TASK, step 4: Using previously registered' if was_registered else '    Registered'
         result = 'last complete optimization geometry' if comp.status == 'no_scf_convergence' and comp.type in ['relax','vc-relax','opt','ts'] else 'results'
-        print(f'{action} {result} on State {comp.qc_data.fstate!r} (status={comp.status}).')
+        destination = 'the Computation' if comp.qc_data.fstate is None else f'State {comp.qc_data.fstate!r}'
+        print(f'{action} {result} on {destination} (status={comp.status}).')
     return handle_continuation(comp, environment, options, registration_worked=worked, handle_errors=handle_errors, array_computations=array_computations, debug=debug)
 
 
@@ -473,26 +475,26 @@ def handle_pending_computation(comp: object, environment: object, options: objec
             if debug > 0: print(f'    Waiting for step {waiting_step} to finish and register.')
             return ''
 
-    # In general, check whether the current attempt is queued or running before submission.
-    if array_computations is None:
-        comp.check_submission_status(environment, debug=max(debug-1,0))
-        if comp.isrunning and not options.ignore_submitted:
-            if debug > 0: print('    Already queued or running. Waiting for output.')
-            return ''
+    # Array input preparation resolves the geometry for each point.
+    if array_computations is not None:
+        if debug > 0: print(f'    Adding {comp.inp_name} to the findiff submission list.')
+        array_computations.append(comp)
+        return ''
+
+    comp.check_submission_status(environment, debug=max(debug-1,0))
+    if comp.isrunning and not options.ignore_submitted:
+        if debug > 0: print('    Already queued or running. Waiting for output.')
+        return ''
 
     # The Computation requires an initial State (istate) with geometry.
     if not comp.verify_state(comp.qc_data.istate): 
         return f"Retry pending for {comp.out_path} --> Initial state '{comp.qc_data.istate}' is missing or lacks geometry.\n"
 
     # Submit the current attempt, which creates input files and queues the job.
-    if array_computations is not None:
-        if debug > 0: print(f'    Adding {comp.inp_name} to the findiff submission list.')
-        array_computations.append(comp)
-    else:
-        if debug > 0: print(f'    Requesting submission from State {comp.qc_data.istate!r}.')
-        comp.run(environment, options, debug=debug)
-        # Marks the System for saving, even when submission fails, so that the new run number is recorded.
-        comp._job._workflow._branch._system.should_save = True
+    if debug > 0: print(f'    Requesting submission from State {comp.qc_data.istate!r}.')
+    comp.run(environment, options, debug=debug)
+    # Marks the System for saving, even when submission fails, so that the new run number is recorded.
+    comp._job._workflow._branch._system.should_save = True
     return ''
 
 
@@ -602,17 +604,17 @@ def handle_failed_output(comp: object, environment: object, options: object, han
         comp.isregistered = False
         comp.isfinished   = False
         comp.isgood       = False
-        if options.want_submit and comp.verify_state(comp.qc_data.istate):
-            if array_computations is not None:
-                if debug > 0: print(f'    Adding {comp.inp_name} to the findiff submission list for a same-run retry.')
-                array_computations.append(comp)
-            else:
-                if debug > 0: print(f'    Requesting the same run again from State {comp.qc_data.istate!r}.')
-                comp.run(environment, options, debug=debug)
+        if not options.want_submit:
+            return f'Retry pending for {comp.out_path} --> Automatic submission is disabled.\n'
+        if array_computations is not None:
+            if debug > 0: print(f'    Adding {comp.inp_name} to the findiff submission list for a same-run retry.')
+            array_computations.append(comp)
             return ''
-        if options.want_submit: 
+        if not comp.verify_state(comp.qc_data.istate):
             return f"Retry pending for {comp.out_path} --> Initial state '{comp.qc_data.istate}' is missing or lacks geometry.\n"
-        return f'Retry pending for {comp.out_path} --> Automatic submission is disabled.\n'
+        if debug > 0: print(f'    Requesting the same run again from State {comp.qc_data.istate!r}.')
+        comp.run(environment, options, debug=debug)
+        return ''
     return f'Retry pending for {comp.out_path} --> Run SCOPE again to prepare and submit the next attempt.\n'
 
 ##############
