@@ -580,7 +580,7 @@ def interpret_job_recovery(job_data: object) -> None:
     Both strategies default to 'standard'. Uses the legacy recovery setting
     when scf_recovery is absent. Updates job_data in place and removes the
     legacy key from both its attributes and its input dictionary.
-    """:
+    """
     # Resolves the strategy names, allowing "recovery" as a legacy SCF setting.
     scf_recovery = getattr(job_data,'scf_recovery',getattr(job_data,'recovery','standard'))
     opt_recovery = getattr(job_data,'opt_recovery','standard')
