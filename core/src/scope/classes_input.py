@@ -549,7 +549,7 @@ def interpret_workflow_from_user(sys: object, job_data: object, debug: int=0):
     workflow accepts a name/pattern or a list, matched case-insensitively against
     System sources. Shell-style *, ? and [...] patterns are supported; '*' selects
     all sources. Preserves selector order and source order within each match.
-    Raises ValueError for invalid selectors or any selector matching no source.
+    Raises ValueError for invalid selectors and prints a warning for selectors matching no source.
     Returns the expanded list without changing job_data; branch membership is irrelevant.
     """
     if not hasattr(job_data,"workflow"):
@@ -567,7 +567,7 @@ def interpret_workflow_from_user(sys: object, job_data: object, debug: int=0):
         if not isinstance(selector,str) or not selector: 
             raise ValueError("INTERPRET_WORKFLOW_FROM_USER: job_data.workflow selectors must be nonempty strings")
         matches = [name for name in names if fnmatchcase(name,selector.lower())]
-        if not matches: raise ValueError(f"INTERPRET_WORKFLOW_FROM_USER: No source matches workflow selector {selector!r}")
+        if not matches: print(f"Warning: No source matches workflow selector {selector!r} for this system={sys.name!r}")
         for name in matches:
             if name not in workflows: workflows.append(name)
 
@@ -580,7 +580,7 @@ def interpret_job_recovery(job_data: object) -> None:
     Both strategies default to 'standard'. Uses the legacy recovery setting
     when scf_recovery is absent. Updates job_data in place and removes the
     legacy key from both its attributes and its input dictionary.
-    """
+    """:
     # Resolves the strategy names, allowing "recovery" as a legacy SCF setting.
     scf_recovery = getattr(job_data,'scf_recovery',getattr(job_data,'recovery','standard'))
     opt_recovery = getattr(job_data,'opt_recovery','standard')
