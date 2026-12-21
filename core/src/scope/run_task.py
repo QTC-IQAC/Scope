@@ -207,7 +207,7 @@ def print_findiff_summary(job: object, array_computations: list | None, active_c
     workflow    = job._workflow
     branch      = workflow._branch
     expected    = 6*len(job.source.labels)+1
-    converged   = {comp.keyword for comp in job.computations if not comp.has_update and comp.isregistered and comp.isfinished and comp.isgood and comp.input_exists and comp.output_exists and getattr(comp,'forces',None) is not None}
+    converged   = {comp.keyword for comp in job.computations if not comp.has_update and comp.isregistered and comp.isgood and comp.input_exists and comp.output_exists and getattr(comp,'forces',None) is not None}
     registered  = sum(comp.isregistered and comp not in registered_before for comp in job.computations)
     retries     = len(job.computations)-initial_attempts
     print_inside_heading(f'RUN_TASK: Finite-differences Summary for {branch._system.name} -> {branch.name} -> {workflow.name} -> {job.name}')

@@ -453,8 +453,10 @@ def get_VNM_from_findiff(job: object, proj_rot: bool=False, proj_tra: bool=True,
 
     Selects the latest (step, run_number) for every _atom_axis_pos/neg keyword,
     independent of list order. Returns None while any point is missing, pending,
-    unsuccessful or lacks forces. Invalid stencils raise ValueError. Inputs must
-    match the reference State's atom order, cell and symmetric displacements.
+    unsuccessful or lacks forces. A converged SCF with complete forces can
+    contribute even if QE stops before normal termination. Invalid stencils
+    raise ValueError. Inputs must match the reference State's atom order, cell
+    and symmetric displacements.
     Uses submitted atomic masses and actual rounded steps, converting QE forces
     from Ry/Bohr. A 'ref' computation, when present, must supply converged energy
     and forces at the undisplaced geometry; Job registration requires it. The
@@ -492,7 +494,7 @@ def get_VNM_from_findiff(job: object, proj_rot: bool=False, proj_tra: bool=True,
     for name, expected in zip(names, geoms):
         comp = latest[name]
         if comp.software != 'qe' or comp.type != 'scf': raise ValueError("GET_VNM_FROM_FINDIFF: Displacements must be QE SCF computations")
-        valid = comp.isregistered and getattr(comp,'isfinished',False) and getattr(comp,'isgood',False) and not comp.has_update
+        valid = comp.isregistered and getattr(comp,'isgood',False) and not comp.has_update
         if not valid or not Path(comp.out_path).is_file() or getattr(comp,'forces',None) is None:
             if debug > 0: print(f"GET_VNM_FROM_FINDIFF: Waiting for converged forces at {name}, run {comp.run_number}")
             return None

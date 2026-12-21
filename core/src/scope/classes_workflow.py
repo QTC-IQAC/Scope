@@ -1339,6 +1339,8 @@ class Job(object):
         if allgood and self.job_setup == 'findiff':
             from scope.register_data import reg_findiff
             allgood = reg_findiff(self, debug=max(debug-1,0))
+            # A complete set of modes finishes the Job even if QE stopped after printing forces.
+            if allgood: allfinished = True
 
         self.isgood       = allgood
         self.isfinished   = allfinished

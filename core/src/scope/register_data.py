@@ -211,7 +211,7 @@ def reg_findiff(job: object, debug: int=0) -> bool:
     current = sorted((comp for comp in job.computations if not comp.has_update), key=lambda comp: comp.keyword)
     ref_comp = next((comp for comp in current if comp.keyword == 'ref'),None)
     if ref_comp is None: return False
-    if not ref_comp.isregistered or not getattr(ref_comp,'isgood',False) or not getattr(ref_comp,'isfinished',False): return False
+    if not ref_comp.isregistered or not getattr(ref_comp,'isgood',False): return False
     if getattr(ref_comp,'energy',None) is None or not np.isfinite(ref_comp.energy) or getattr(ref_comp,'forces',None) is None: return False
     try:
         attempts = tuple((comp.keyword, comp.step, comp.run_number, getattr(comp,'registration_time',None)) for comp in current)
