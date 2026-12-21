@@ -485,24 +485,27 @@ def handle_failed_output(comp: object, environment: object, options: object, han
     - Otherwise, it moves a nonempty output file to comp.out_path + '_part', or removes an
       empty output, and discards the stored lines and parser object.
 
-    Aborted/empty attempts can be submitted again with the same step/run number
-    when submission is enabled and the initial geometry exists. Other failures
-    remain pending for a later invocation. No new Computation is created here.
+    Aborted or empty attempts and finite-difference SCFs without forces can be
+    submitted again with the same step and run number. Other failures remain
+    pending for a later invocation.
 
     Parameters:
         handle_errors (bool): Permit file archiving/removal and automatic retry.
         continuation_stopped (bool): Recovery declined another attempt; retain
             the output for inspection.
-        registration_worked (bool): Skips all file handling when True.
+        registration_worked (bool): Whether the output supplied results for registration.
         array_computations (list | None): Collects same-run retries for a findiff array.
 
     Returns:
         str: A failure or pending-retry message, or '' if handled/preserved.
     """
 
-    # 1) Handles outputs whose registration failed.
-    if debug > 0: print(f'RUN_TASK, step 5.3: Registration worked={registration_worked}')
-    if registration_worked: return ''
+    # 1) Checks registration and the forces required for finite differences.
+    missing_forces = comp._job.job_setup == 'findiff' and comp.status == 'worked' and getattr(comp,'forces',None) is None
+    if debug > 0:
+        if missing_forces: print('RUN_TASK, step 5.3: Finite-difference SCF has no usable forces.')
+        else:              print(f'RUN_TASK, step 5.3: Registration worked={registration_worked}')
+    if registration_worked and not missing_forces: return ''
 
     # 2) Preserves outputs with a later run or exhausted recovery.
     if comp.has_update:
@@ -513,7 +516,9 @@ def handle_failed_output(comp: object, environment: object, options: object, han
     if continuation_stopped: return ''
 
     # 3) Checks whether automatic error handling is enabled.
-    if not handle_errors: return f'Registration failed for current attempt: {comp.out_path} --> Inspect the output or rerun with automatic error handling (-e).\n'
+    if not handle_errors:
+        if missing_forces: return f'{comp.out_path} --> Finite-difference SCF has no usable forces. Rerun with automatic error handling (-e) to retry this attempt.\n'
+        return f'Registration failed for current attempt: {comp.out_path} --> Inspect the output or rerun with automatic error handling (-e).\n'
 
     # 4) Preserves queued or running attempts unless ignore_submitted is set.
     if comp.status == 'aborted' and options.want_submit and array_computations is None:
@@ -535,11 +540,12 @@ def handle_failed_output(comp: object, environment: object, options: object, han
     comp.check_files()
     comp._job._workflow._branch._system.should_save = True
 
-    # 6) Checks whether an aborted or empty attempt can be submitted again under the same run number.
-    if comp.status == 'aborted' or empty_output:
+    # 6) Resubmits an aborted, empty or force-free attempt under the same run number.
+    if comp.status == 'aborted' or empty_output or missing_forces:
         comp.isregistered = False
         comp.isfinished   = False
         comp.isgood       = False
+        if missing_forces: comp.qc_data._mod_attr('print_forces',True)
         if not options.want_submit:
             return f'Retry pending for {comp.out_path} --> Automatic submission is disabled.\n'
         if array_computations is not None:

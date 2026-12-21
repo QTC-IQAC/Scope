@@ -1871,15 +1871,17 @@ class Computation(object):
                 return ''
             return f'Missing input for current attempt: {self.out_path} --> Inspect the computation files.\n'
 
-        # 3) Registers the output or reuses the saved registration.
-        was_registered = self.isregistered
+        # 3) Registers the output again if an older finite-difference registration lacks forces.
+        missing_forces = self.isregistered and not self.has_update and self._job.job_setup == 'findiff' and self.status == 'worked' and getattr(self,'forces',None) is None
+        register_output = not self.isregistered or missing_forces
         worked = True
-        if not was_registered:
+        if register_output:
+            if missing_forces: self.qc_data._mod_attr('print_forces',True)
             if debug > 0: print('RUN_TASK, step 4: Registering output.')
             worked = self.register(debug=debug)
             system.should_save = True
         if debug > 0 and worked:
-            action = 'RUN_TASK, step 4: Using previously registered' if was_registered else '    Registered'
+            action = '    Registered' if register_output else 'RUN_TASK, step 4: Using previously registered'
             result = 'last complete optimization geometry' if self.status == 'no_scf_convergence' and self.type in ['relax','vc-relax','opt','ts'] else 'results'
             destination = 'the Computation' if self.qc_data.fstate is None else f'State {self.qc_data.fstate!r}'
             print(f'{action} {result} on {destination} (status={self.status}).')
