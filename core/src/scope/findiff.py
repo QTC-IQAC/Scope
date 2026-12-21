@@ -83,7 +83,8 @@ def setup_findiff_computations(job, qc_data, debug: int=0):
     Displaced attempts get their geometry during input preparation and store
     their SCF results on the Computation. The reference SCF has a separate
     result State so it can also register on a Job with a shared initial and
-    final State.
+    final State. Rebuilds later runs from their existing file pairs before
+    recovery is evaluated.
     """
     import os
     from copy import deepcopy
@@ -160,20 +161,43 @@ def setup_findiff_computations(job, qc_data, debug: int=0):
         ref_state.set_cell(cell.copy(), deepcopy(reference.cell_param))
         system.should_save = True
 
-    # 4) Adds missing Computations. Displaced points generate their geometry at input time.
-    for keyword in [*points, 'ref']:
-        if keyword in existing: continue
-        point_qc = deepcopy(qc_data)
-        state_name = ref_name if keyword == 'ref' else None
-        point_qc._mod_attr('istate', state_name)
-        point_qc._mod_attr('fstate', state_name)
-        point_qc._mod_attr('print_forces', True)
-        comp = job.add_computation(point_qc, 1, job.path, comp_keyword=keyword, debug=max(debug-1,0))
-        comp.set_name()
-        comp.set_paths()
-        system.should_save = True
+    # 4) Rebuilds attempts with existing file pairs and creates run 1 for new points.
+    keywords = [*points, 'ref']
+    on_disk = _findiff_runs_on_disk(job, set(keywords))
+    last_runs = {}
+    for comp in job.computations:
+        if comp.step == 1: last_runs[comp.keyword] = max(comp.run_number,last_runs.get(comp.keyword,0))
+    for keyword in keywords:
+        runs = [run for run in on_disk.get(keyword,()) if run > last_runs.get(keyword,0)]
+        if keyword not in existing and not runs: runs = [1]
+        for run in sorted(runs):
+            point_qc   = deepcopy(qc_data)
+            state_name = ref_name if keyword == 'ref' else None
+            point_qc._mod_attr('istate', state_name)
+            point_qc._mod_attr('fstate', state_name)
+            point_qc._mod_attr('print_forces', True)
+            comp = job.add_computation(point_qc, 1, job.path, comp_keyword=keyword, is_update=run > 1, debug=max(debug-1,0))
+            comp.run_number = run
+            comp.set_name()
+            comp.set_paths()
+            system.should_save = True
 
     if debug > 0: print(f'FINDIFF: {len(points)} displacements and reference SCF; one-sided step {step:g} {units}')
+
+
+def _findiff_runs_on_disk(job, keywords: set) -> dict[str,list[int]]:
+    """Finds run numbers with both QE input and output files for known finite-difference points."""
+    from pathlib import Path
+
+    prefix = f'{job.source._sys.name}_{job.source.name}_{job.name}_r'
+    runs = {}
+    for output in Path(job.path).iterdir():
+        if output.suffix != '.out' or not output.name.startswith(prefix): continue
+        run, _, keyword = output.stem[len(prefix):].partition('_')
+        if keyword not in keywords or not run.isascii() or not run.isdecimal() or run.startswith('0'): continue
+        if output.is_file() and output.with_suffix('.input').is_file():
+            runs.setdefault(keyword,[]).append(int(run))
+    return runs
 
 
 def _release_findiff_states(job, states):
