@@ -288,6 +288,7 @@ def check_qc_data(data: object, debug: int=0) -> None:
         - verbosity (QE): 'low' (default) or 'high'. QE also accepts 'default' and 'minimal'
           for low output and 'medium' and 'debug' for high output. SCF recovery inputs use high output.
         - cubeside (QE): finite positive number in Bohr. Required when generating an isolated molecule's input.
+        - ecutwfc, ecutrho (QE): optional finite positive cutoffs in Ry. Each requested value is raised to the automatic cutoff if needed.
         - diagonalization (QE): 'david' ('davidson'), 'cg', 'ppcg', 'paro', 'rmm-davidson' ('rmm' or 'rmm-diis'), or 'rmm-paro'.
         - opt_step_length (G16): positive integer for MaxStep, in units of 0.01 Bohr for Cartesian optimizations.
         - opt_maxstep (G16): positive integer for MaxCycles, the maximum number of geometry iterations per run.
@@ -323,6 +324,12 @@ def check_qc_data(data: object, debug: int=0) -> None:
             side = data.cubeside
             if isinstance(side,bool) or not isinstance(side,(int,float,np.integer,np.floating)) or not 0 < side <= sys.float_info.max:
                 raise ValueError("CHECK_QC_DATA: cubeside must be a finite positive number in Bohr")
+        ## Plane-wave cutoffs
+        for setting in ('ecutwfc','ecutrho'):
+            value = getattr(data,setting,None)
+            if value is None: continue
+            if isinstance(value,bool) or not isinstance(value,(int,float,np.integer,np.floating)) or not 0 < value <= sys.float_info.max:
+                raise ValueError(f"CHECK_QC_DATA: {setting} must be a finite positive number in Ry")
         ## Diagonalization Solvers
         solvers = ('david','davidson','cg','ppcg','paro','rmm','rmm-diis','rmm-davidson','rmm-paro')
         solver = getattr(data,'diagonalization','david')
@@ -457,6 +464,8 @@ def fill_qc_data(data: object, debug: int=0):
         if not hasattr(data,"version"):       data._add_attr("version", float(7.0))
         if not hasattr(data,"verbosity"):     data._add_attr("verbosity", "low")
         if not hasattr(data,"pp_library"):    data._add_attr("pp_library", "vanderbilt")
+        if not hasattr(data,"ecutwfc"):       data._add_attr("ecutwfc", None)
+        if not hasattr(data,"ecutrho"):       data._add_attr("ecutrho", None)
         if not hasattr(data,"functional"):    data._add_attr("functional", "pbe")
         if not hasattr(data,"is_hubbard"):    data._add_attr("is_hubbard", False)
         if not hasattr(data,"is_grimme"):     data._add_attr("is_grimme", False)

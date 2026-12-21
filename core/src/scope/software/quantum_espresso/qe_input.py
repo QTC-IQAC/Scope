@@ -175,9 +175,13 @@ def gen_qe_input(comp: object, *, input_state: object | None=None, debug: int=0)
             if cutoff_rho > min_corho:      min_corho = cutoff_rho      # updates
             #if cutoff_rho < 10*cutoff_wfc:  min_corho = 10*cutoff_wfc   # updates
 
-        if min_corho < 10*min_cowfc: min_corho = 10*min_cowfc   ## Minimum value for cutoff_rho is 10 times the cutoff_wfc
+        if min_corho < 10*min_cowfc: min_corho = 10*min_cowfc   ## Minimum density cutoff based on the pseudopotential wavefunction cutoff
         if comp.qc_data.comp_type == "vc-relax": 
             min_cowfc *= 2; min_corho *= 2  ## In vc-relax it is convenient to minimize pulay stress
+
+        ## Applies requested cutoffs after determining the automatic floors for this calculation.
+        ecutwfc = max(min_cowfc, getattr(comp.qc_data,'ecutwfc',None) or min_cowfc)
+        ecutrho = max(min_corho, getattr(comp.qc_data,'ecutrho',None) or min_corho)
 
         print(" &system", file=inp)
         print("    nosym = .true.", file=inp)
@@ -190,7 +194,7 @@ def gen_qe_input(comp: object, *, input_state: object | None=None, debug: int=0)
         elif system_type == "cell":     
             print(f"    ibrav=0,", file=inp)
 
-        print(f"    nat={istate.natoms}, ntyp={nspecies}, ecutwfc={int(min_cowfc)}, ecutrho={float(min_corho)}", file=inp)
+        print(f"    nat={istate.natoms}, ntyp={nspecies}, ecutwfc={ecutwfc}, ecutrho={float(ecutrho)}", file=inp)
         print(f"    nspin=2,", file=inp)
         print(f"    tot_charge={istate.charge}", file=inp)
         print(f"    tot_magnetization={istate.spin}", file=inp)
