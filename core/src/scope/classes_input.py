@@ -222,7 +222,7 @@ def check_job_data(data: object, debug: int=0) -> None:
         - scf_recovery: SCF strategy name, defaulting to 'standard'. Accepts legacy 'recovery' when 'scf_recovery' is absent.
         - opt_recovery: Geometry optimization recovery strategy, defaulting to 'standard'.
         - save_wf: False, None, True, 'job' or 'workflow'; string aliases 'none', 'false' and 'true' are also accepted, ignoring case and surrounding spaces.
-          For findiff array Jobs, selecting 'job' works slightly different. It saves the checkpoint of the reference SCF, and uses it to initialize the displaced SCFs.
+          Defaults to 'job' for findiff and False for other Job setups. For findiff, 'job' saves the reference SCF checkpoint and uses it to initialize each displaced SCF.
         - job_setup: 'regular', 'rep_opt', 'findiff' or 'find_minimum'.
         - max_steps: positive integer for 'rep_opt' or 'find_minimum'.
         - findiff_displacement: finite positive number for 'findiff', in findiff_units.
@@ -368,10 +368,13 @@ def fill_job_data(data: object, debug: int=0):
     if not hasattr(data,"requisites"):    data._add_attr("requisites", [])
     if not hasattr(data,"constrains"):    data._add_attr("constrains", ['self'])
     if not hasattr(data,"must_be_good"):  data._add_attr("must_be_good", True)
-    if not hasattr(data,"save_wf"):       data._add_attr("save_wf", False)
 
     data._mod_attr('job_setup',data.job_setup.strip().lower())
     interpret_job_recovery(data)
+
+    # Findiff jobs default to saving the wavefunction 
+    if not hasattr(data,'save_wf'): 
+        data._add_attr('save_wf', 'job' if data.job_setup == 'findiff' else False)
 
     # None also disables storage of the wavefunction. Input_data reads an unquoted None as the string 'none'.
     save_wf = data.save_wf
