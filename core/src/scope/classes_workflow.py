@@ -399,7 +399,7 @@ class Job(object):
         compress():                     Archives the Job's computation files.
         decompress():                   Restores the archived files.
         store_computations():           Archives the files and releases the Computation objects.
-        remove_stored_files():          Removes loose copies after the stored Job has been saved.
+        remove_stored_files():          Removes original files from the Job directory after the stored Job has been saved.
     """
     def __init__(self, job_data: object, _workflow: object):        
         self.version          = __version__
@@ -781,13 +781,52 @@ class Job(object):
         # Locate the archive in the Job's directory even when restoring elsewhere.
         return decompress_files(self._archive_path(), destination=destination, overwrite=overwrite, remove_files=remove_files, debug=debug)
 
+    def restore_archived_files(self, debug: int=0) -> bool:
+        """Restores missing Job files from the archive in the computation directory.
+
+        The manifest identifies the Job and lists the files to check. Returns
+        True if files were restored and False if there is no archive or every
+        listed file is already present. Keeps the archive and raises an error
+        for an incomplete archive pair, a corrupt archive during restoration,
+        or a conflict with an existing file.
+        """
+        from pathlib import Path
+        from tarfile import TarError
+        from zlib import error as ZlibError
+        from scope.read_write import load_json
+
+        archive  = Path(self._archive_path())
+        manifest = archive.with_suffix('').with_suffix('.json')
+        # A missing half of the pair could hide completed computations.
+        if not (os.path.lexists(archive) or os.path.lexists(manifest)): return False
+        if not (archive.is_file() and manifest.is_file()):
+            raise FileNotFoundError(f'Expected both {archive} and {manifest}')
+
+        # Read the inventory before opening the potentially large archive.
+        data     = load_json(manifest)
+        metadata = data.get('metadata') if isinstance(data,dict) else None
+        if not isinstance(metadata,dict) or metadata.get('job') != self.name or metadata.get('workflow') != self._workflow.name:
+            raise ValueError(f'Archive manifest does not describe this Job: {manifest}')
+        files = data.get('files')
+        if not isinstance(files,dict) or not files:
+            raise ValueError(f'Invalid file inventory in {manifest}')
+        if all((archive.parent / name).is_file() for name in files): return False
+
+        # Decompression checks the archive and refuses to replace conflicting files.
+        if debug > 0: print(f'    Restoring computation files from {archive}. This may take a while.', flush=True)
+        try:
+            return bool(self.decompress(debug=debug))
+        except (TarError, ZlibError, EOFError, KeyError, TypeError) as exc:
+            raise ValueError(f'Cannot read {archive}: {exc}') from exc
+
     def store_computations(self, debug: int=0) -> str:
         """Archives a finished Job and releases its Computations from the System.
 
         Creates an archive or verifies the existing one before detaching the
         Computations from the Job and its States. Keeps the registered results,
         status, attempt count and elapsed time. Returns the archive path and
-        marks the System for saving. Loose files can be removed after saving.
+        marks the System for saving. The caller can delete the original files
+        from the Job directory after saving the System.
         """
         from pathlib import Path
         from scope.read_write import compress_files, verify_file_archive
@@ -830,12 +869,107 @@ class Job(object):
         return str(archive)
 
     def remove_stored_files(self, debug: int=0) -> None:
-        """Removes matching loose files after a stored Job has been saved."""
+        """Deletes the original computation files after the stored Job has been saved.
+
+        Verifies the archive first. Deletes a file from the Job directory only
+        if its contents match the archived copy and the manifest permits removal.
+        """
         from scope.read_write import verify_file_archive
 
         if not getattr(self,'is_stored',False) or self._workflow._branch._system.should_save:
-            raise ValueError(f'Save Job {self.name!r} as stored before removing its loose files')
+            raise ValueError(f'Save Job {self.name!r} as stored before removing the original computation files')
         verify_file_archive(self._archive_path(), remove_files=True, debug=debug)
+
+    def process(self, qc_data: object, inp_path: str, environment: object, options: object, handle_errors: bool=False, debug: int=0) -> tuple[bool,str]:
+        """Processes a Job whose workflow prerequisites have been met.
+
+        Restores available files, sets up the Computations, and processes each
+        attempt, including continuations added during processing. Updates the
+        Job and Workflow status before handling finite-difference arrays. Skips
+        Jobs already marked as stored.
+
+        Parameters:
+            qc_data (object): QC settings used to create the initial Computations.
+            inp_path (str): Task file used to refresh each attempt's QC settings.
+            environment (object): Environment used to check queues and submit work.
+            options (object): Submission and overwrite settings from the task.
+            handle_errors (bool): Allows failed-output archiving and same-run retries.
+            debug (int): Reporting level. At 1, prints a summary for finite-difference Jobs.
+
+        Returns:
+            tuple[bool, str]: Whether the Job was evaluated and any follow-up messages.
+        """
+        from scope.run_task import COMPUTATION_PROGRESS_THRESHOLD, print_inside_heading, submit_or_archive_findiff
+
+        # 1) Restores archived files so they can be registered.
+        if getattr(self,'is_stored',False): return False, ''
+        try:
+            self.restore_archived_files(debug=debug)
+        except (OSError, ValueError) as exc:
+            return False, f'{self.path} --> Could not restore archived files for Job {self.name!r}: {exc}\n'
+
+        # 2) Checks the queue and prepares to collect finite-difference array members.
+        is_findiff         = self.job_setup == 'findiff'
+        active_jobs        = {}
+        active_ids         = set()
+        active_names       = set()
+        active_count       = 0
+        array_computations = None
+        if is_findiff and options.want_submit:
+            if environment.scheduler not in ['slurm','sge']:
+                return False, f'{self.path} --> Submitting a findiff Job requires Slurm or SGE.\n'
+            try:
+                active_jobs, active_ids, active_names = environment.get_active_submissions(self.path)
+            except RuntimeError as exc:
+                return False, f'{self.path} --> {exc}\n'
+            array_computations = []
+
+        # 3) Sets up the Computations and records the counts for progress reporting.
+        if is_findiff and debug > 0:
+            expected_points = 6*len(self.source.labels)+1
+            if expected_points >= COMPUTATION_PROGRESS_THRESHOLD:
+                print(f'    Preparing {expected_points:,} finite-difference points. This may take a while.', flush=True)
+        report            = self.set_computations_from_setup(qc_data, debug=debug) or ''
+        initial_attempts  = len(self.computations)
+        registered_before = {comp for comp in self.computations if comp.isregistered} if is_findiff and debug > 0 else set()
+        show_progress     = debug > 0 and initial_attempts >= COMPUTATION_PROGRESS_THRESHOLD
+        if debug > 0 and not self.computations: print('    No computations to process for this Job.')
+        if show_progress: print(f'RUN_TASK, step 3: Checking {initial_attempts:,} computation attempts. This may take a while.', flush=True)
+
+        # 4) Visits the live list, including any continuations added during processing.
+        workflow   = self._workflow
+        branch     = workflow._branch
+        comp_debug = 0 if is_findiff and debug == 1 else debug
+        job_number = workflow.jobs.index(self)+1 if comp_debug > 0 else None
+        for comp_number, comp in enumerate(self.computations,1):
+            # 4.1) Prints the attempt heading.
+            if comp_debug > 0:
+                keyword = f' -> Keyword: {comp.keyword!r}' if comp.keyword else ''
+                print_inside_heading(f' {branch._system.name} -> {branch.name} -> {workflow.name} -> {self.name} -> Step: {comp.step} -> Run: {comp.run_number}{keyword}')
+                print(f'RUN_TASK, step 3.0: Job {job_number}/{len(workflow.jobs)}, computation {comp_number}/{len(self.computations)}')
+
+            # 4.2) Counts active array or individual attempts and waits for them unless requested otherwise.
+            if array_computations is not None and (str(getattr(comp,'job_id',None)) in active_ids or comp.name in active_names):
+                active_count += 1
+                if not options.ignore_submitted:
+                    if comp_debug > 0: print('    Already queued or running. Waiting for output.')
+                    continue
+
+            # 4.3) Processes the attempt and collects its follow-up messages.
+            message = comp.process(inp_path, environment, options, handle_errors=handle_errors, array_computations=array_computations, debug=comp_debug)
+            # Batch drivers print finite-difference follow-up with the final report.
+            if comp_debug > 0 and message and not is_findiff: print(f'    {message.rstrip()}')
+            report += message
+
+        # 5) Updates the Job and Workflow status from the registered attempts.
+        if show_progress: print('    Checking Job completion and registering available results. This may take a while.', flush=True)
+        self.register(debug=max(debug-1,0))
+        workflow.register(debug=max(debug-1,0))
+
+        # 6) Submits eligible finite-difference attempts or archives the finished Job.
+        if is_findiff:
+            report += submit_or_archive_findiff(self, array_computations, environment, options, active_jobs, active_count, initial_attempts, registered_before, debug=debug)
+        return True, report
 
     ###############################
     ### Create Computations Set ###
@@ -843,7 +977,7 @@ class Job(object):
     def set_computations_from_setup(self, qc_data: object, debug: int=0):
         """Creates computations required by the Job setup while skipping stored Jobs."""
 
-        # A stored Job may have no live Computations or loose input and output files.
+        # A stored Job may have released its Computations and archived their files.
         if getattr(self,'is_stored',False): return ''
 
         #####################
@@ -1684,6 +1818,74 @@ class Computation(object):
             if can_submit:
                 self.submit(environment, debug=debug)
 
+    #######################################
+    def process(self, inp_path: str, environment: object, options: object, handle_errors: bool=False, *, array_computations: list | None=None, debug: int=0) -> str:
+        """Processes one Computation using the current task input and available files.
+
+        Refreshes QC settings, checks for later runs, and locates input/output files.
+        If the output is missing, clears recorded completion flags and checks
+        whether to submit. With both files present, registers or reuses the
+        results, then evaluates continuation and recovery. Reports a missing
+        input for the current attempt.
+
+        Parameters:
+            inp_path (str): Task file supplying the current QC settings.
+            environment (object): Environment used for queue checks and submission.
+            options (object): Submission and overwrite settings from the task.
+            handle_errors (bool): Allows failed-output archiving and same-run retries.
+            array_computations (list | None): List to collect eligible array attempts.
+                If None, eligible attempts are submitted individually.
+
+        Returns:
+            str: Messages requiring attention, or '' when there is nothing to report.
+        """
+        from scope.run_task import handle_continuation, handle_pending_computation
+
+        # 1) Refreshes QC settings and checks for later attempts and local files.
+        system = self._job._workflow._branch._system
+        qc_refreshed = self.check_qc_data(inp_path=inp_path, debug=max(debug-1,0))
+        self.check_updates(debug=max(debug-1,0))
+        self.check_files()
+        if debug > 0:
+            print(f'RUN_TASK, step 3.1: Output: {self.out_path}')
+            print(f'    Files: input={self.input_exists}, output={self.output_exists}, submission={self.subfile_exists}')
+            print(f"    is_update={getattr(self,'is_update',False)}, has_update={self.has_update}, QC settings refreshed={qc_refreshed}")
+
+        # 2) Determines whether the attempt has the files needed for registration.
+        # 2.1) Clears cached status for missing outputs and checks whether to submit the attempt.
+        if not self.output_exists:
+            if debug > 0: print('RUN_TASK, step 3.2a: No output. Checking submission.')
+            if self.isregistered or getattr(self,'isfinished',False) or getattr(self,'isgood',False) or hasattr(self,'output') or hasattr(self,'output_lines'):
+                self.isregistered = False
+                self.isfinished   = False
+                self.isgood       = False
+                self.delete_lines()
+                self.delete_output()
+                system.should_save = True
+            return handle_pending_computation(self, environment, options, array_computations=array_computations, debug=debug)
+
+        # 2.2) Reports a missing input for the current attempt and retains superseded outputs.
+        if not self.input_exists:
+            if self.has_update:
+                if debug > 0: print('    Input missing for a superseded run. Keeping its output.')
+                return ''
+            return f'Missing input for current attempt: {self.out_path} --> Inspect the computation files.\n'
+
+        # 3) Registers the output or reuses the saved registration.
+        was_registered = self.isregistered
+        worked = True
+        if not was_registered:
+            if debug > 0: print('RUN_TASK, step 4: Registering output.')
+            worked = self.register(debug=debug)
+            system.should_save = True
+        if debug > 0 and worked:
+            action = 'RUN_TASK, step 4: Using previously registered' if was_registered else '    Registered'
+            result = 'last complete optimization geometry' if self.status == 'no_scf_convergence' and self.type in ['relax','vc-relax','opt','ts'] else 'results'
+            destination = 'the Computation' if self.qc_data.fstate is None else f'State {self.qc_data.fstate!r}'
+            print(f'{action} {result} on {destination} (status={self.status}).')
+
+        # 4) Checks recovery, the next workflow step and failed-output handling.
+        return handle_continuation(self, environment, options, registration_worked=worked, handle_errors=handle_errors, array_computations=array_computations, debug=debug)
 ###########################################
     def register(self, debug: int=0) -> bool:
         """Registers results from the Computation's output and returns whether it succeeded.

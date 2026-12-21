@@ -16,7 +16,7 @@ def get_active_jobs(environment: object) -> dict[str, tuple[int,str,str | None]]
     elif scheduler == 'sge':
         command = join(['qstat','-xml','-g','d','-u',environment.user,'-s','prs'])
     else:
-        raise ValueError(f'Unsupported scheduler for an array queue check: {scheduler!r}')
+        raise ValueError(f'Unsupported scheduler for an active job query: {scheduler!r}')
 
     result = run_command(command)
     if not result.ok: raise RuntimeError(f'Unable to check the {scheduler} queue: {result.stderr}')

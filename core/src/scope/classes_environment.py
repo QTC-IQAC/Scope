@@ -557,6 +557,28 @@ class Environment(object):
         return target_queues[best_idx]
 
     ######
+    def get_active_submissions(self, directory: str | os.PathLike[str]) -> tuple[dict[str,tuple[int,str,str | None]],set[str],set[str]]:
+        """Returns the current user's active jobs and identifies submissions for a working directory.
+
+        For Slurm and SGE, entries without a reported working directory are
+        included as possible matches. Raises RuntimeError if the queue cannot
+        be read.
+
+        Returns:
+            tuple: The user's full queue snapshot keyed by scheduler ID, the
+                matching job and array element IDs, and the matching names of
+                individual jobs. Each snapshot entry contains the core count,
+                job name and working directory, if available.
+        """
+        from scope.submission import get_active_jobs
+
+        active_jobs  = get_active_jobs(self)
+        workdir      = os.path.realpath(directory)
+        active_ids   = {job_id for job_id, (_,_,path) in active_jobs.items() if path is None or os.path.realpath(path) == workdir}
+        active_names = {active_jobs[job_id][1] for job_id in active_ids if job_id.isdigit()}
+        return active_jobs, active_ids, active_names
+
+    ######
     def check_submitted(self, job_name: str, debug: int=0):
         if not hasattr(self,"commands"):   self.set_commands()
         if self.scheduler == "local": return False 

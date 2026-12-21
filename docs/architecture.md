@@ -37,7 +37,7 @@ Its main hierarchy is:
 - Computations represent concrete software runs and their inputs, outputs, and status.
 
 Scope input files describe which actions should be taken on a system.
-The CLI command `scope run` calls `scope.run_task.run_task()` to register completed computations and submit pending ones. Python callers can also use the alternative runner in `scope.run_task_v2`.
+The CLI command `scope run` and Python callers use `scope.run_task.run_task()` to register completed computations and submit pending ones. Before setting up an active Job, the runner lets the Job restore missing computation files from its archive. A Job already marked as stored retains its registered results and skips setup.
 
 ## Runtime Layer
 The runtime layer describes where and how computations are executed. The `Environment` class manages paths, software configuration, and scheduler-specific settings for HPC usage. `Queue` and `Node` are mainly used for queue selection (if more than one is available) when submitting jobs. The Gaussian and Quantum Espresso submission scripts share scheduler directives and Bash commands from `scope.submission`.

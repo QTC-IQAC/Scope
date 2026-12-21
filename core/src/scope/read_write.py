@@ -189,8 +189,8 @@ def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], m
         filenames (list[str]): Files to include, relative to the archive directory.
         metadata (dict | None): Additional data to include in the manifest.
         overwrite (bool): Replaces an existing archive and manifest when True.
-        remove_files (bool): Removes matching loose files after the archive and manifest are in place.
-        keep_files (iterable[str]): Archived filenames that also remain on disk when removing loose files.
+        remove_files (bool): Deletes matching originals from the source directory after writing the archive and manifest.
+        keep_files (iterable[str]): Names of archived files whose originals remain in the source directory.
         debug (int): Verbosity level.
 
     Returns:
@@ -249,7 +249,7 @@ def compress_files(archive_path: str | os.PathLike[str], filenames: list[str], m
                 if os.path.lexists(previous_archive): os.replace(previous_archive, archive_path)
                 else:                                archive_path.unlink()
                 raise
-            if remove_files: _remove_loose_files(directory, file_records, keep_files=keep_files, debug=debug)
+            if remove_files: _remove_archived_originals(directory, file_records, keep_files=keep_files, debug=debug)
         finally:
             lock_path.rmdir()
 
@@ -405,7 +405,7 @@ def _check_archive_members(archive_path: os.PathLike[str], file_records: dict, s
         raise ValueError(f"Missing archive member in {archive_path}: {min(remaining)!r}")
 
 ######
-def _remove_loose_files(directory, file_records: dict, *, keep_files: Iterable[str]=(), debug: int=0) -> None:
+def _remove_archived_originals(directory, file_records: dict, *, keep_files: Iterable[str]=(), debug: int=0) -> None:
     """
     Frees disk space by deleting original files after they have been archived.
 
@@ -419,7 +419,7 @@ def _remove_loose_files(directory, file_records: dict, *, keep_files: Iterable[s
     Parameters:
         directory (Path): Absolute path to the original files' directory, with symbolic links already resolved.
         file_records (dict): Sizes and SHA-256 checksums from a verified archive, keyed by relative filename.
-        keep_files (iterable[str]): Archived filenames whose loose copies are retained.
+        keep_files (iterable[str]): Names of archived files whose originals remain in the source directory.
         debug (int): Verbosity level.
     """
     import hashlib
@@ -474,13 +474,13 @@ def _matches_archived_file(path, record: dict) -> bool:
 ######
 def verify_file_archive(archive_path: str | os.PathLike[str], required_files: Iterable[str]=(), *, remove_files: bool=False, debug: int=0) -> None:
     """
-    Verifies an existing archive against its manifest and any required loose files.
+    Verifies an archive against its manifest and checks required files that still exist in the source directory.
 
     Parameters:
         archive_path (str | PathLike): Path to the .tar.gz file.
         required_files (iterable[str]): Names that must be archived, relative to the archive directory.
-            Any loose copies of these files are checked against the manifest.
-        remove_files (bool): Removes matching loose files after verification, respecting the manifest's keep_files list.
+            The function also checks any originals still present in the source directory.
+        remove_files (bool): Deletes matching originals after verification, keeping files listed in the manifest's keep_files.
         debug (int): Verbosity level.
     """
     from pathlib import Path
@@ -501,13 +501,13 @@ def verify_file_archive(archive_path: str | os.PathLike[str], required_files: It
         for name in required_files:
             path = _archive_member_path(directory, name)
             if path.exists() and not _matches_archived_file(path, file_records[name]):
-                raise ValueError(f"Loose file differs from its archived copy: {path}")
+                raise ValueError(f"Original file differs from its archived copy: {path}")
         _check_archive_members(archive_path, file_records)
         if remove_files:
             keep_files = manifest.get("keep_files", [])
             if not isinstance(keep_files, list) or set(keep_files).difference(file_records):
                 raise ValueError(f"Invalid list of files to retain in {manifest_path}")
-            _remove_loose_files(directory, file_records, keep_files=keep_files, debug=debug)
+            _remove_archived_originals(directory, file_records, keep_files=keep_files, debug=debug)
     except (TarError, EOFError, KeyError, TypeError) as exc:
         raise ValueError(f"Cannot verify archive {archive_path}: {exc}") from exc
     finally:
