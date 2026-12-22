@@ -53,6 +53,17 @@ class Environment(object):
         self.selected_queues        = [] 
         self.method                 = 'weighted'
 
+    # This might be relevant only in rare cases. 
+    def __setstate__(self, state: dict) -> None:
+        """Restores the Environment and refreshes saved Slurm queue queries."""
+        # Pickle calls this method when loading a saved Environment, with its stored attributes.
+        self.__dict__.update(state)
+        if getattr(self,'scheduler',None) == 'slurm':
+            # Saved commands may predate the user filter. Rebuild the query templates and keep other command settings.
+            previous_commands = getattr(self,'commands',{})
+            self.set_commands()
+            self.commands.update({key:value for key,value in previous_commands.items() if key not in ('get_user_usage','get_user_waiting','check_job')})
+
     ######
     def set_scheduler(self):
         """
@@ -92,11 +103,13 @@ class Environment(object):
         """
         if not hasattr(self,"scheduler"): self.set_scheduler()
         if self.scheduler == "slurm":
-            string_squeue = str('"%.10i %.9P %.50j %.12u %.2t %.12M %.5C %.3D %R"')
+            from shlex import quote
+            squeue = f'squeue --noheader --user {quote(self.user)}'
+            string_squeue = '"%.10i %.9P %.50j %.12u %.2t %.12M %.5C %.3D %R"'
             self.commands = {
-                "get_user_usage"   : f'squeue -o {string_squeue}',
-                "get_user_waiting" : f'squeue -o {string_squeue} | grep {self.user} | grep " PD "',
-                "check_job"        : 'squeue -o "%.60j %.12u"',
+                "get_user_usage"   : f'{squeue} --states=R -o {string_squeue}',
+                "get_user_waiting" : f'{squeue} --states=PD -o {string_squeue}',
+                "check_job"        : f'{squeue} -o "%.60j %.12u"',
                 "submit"           : 'sbatch',
                 "get_queues"       : 'sinfo',}
         elif self.scheduler == "sge":
@@ -339,6 +352,15 @@ class Environment(object):
 ##################
 ## Running Jobs ##
 ##################
+    def _query_queue(self, command: str) -> str:
+        """Returns a scheduler listing or raises QueueQueryError when it is unavailable."""
+        if not hasattr(self,'commands'): self.set_commands()
+        result = run_command(self.commands[command], timeout=30 if self.scheduler == 'slurm' else 10)
+        if result.ok: return result.stdout
+        # Grid Engine queries that end in grep return 1 for an empty listing.
+        if self.scheduler == 'sge' and command in ('get_user_waiting','check_job') and result.returncode == 1 and not result.stderr: return ''
+        raise QueueQueryError(f'{result.command} failed: {result.stderr or f"exit status {result.returncode}"}')
+
     def get_user_requested(self, debug: int=0):
         self.get_user_waiting(debug=debug)
         self.get_user_running(debug=debug)
@@ -347,13 +369,9 @@ class Environment(object):
         return self.user_requested_cpus, self.user_requested_jobs
 
     def get_user_waiting(self, debug: int=0):
-        if not hasattr(self,"commands"): self.set_commands()
         self.user_waiting_cpus = int(0)
         self.user_waiting_jobs = int(0)
-
-        res = run_command(self.commands["get_user_waiting"])
-        if res.ok: text = res.stdout.rstrip().splitlines()
-        else:      return self.user_waiting_cpus, self.user_waiting_jobs
+        text = self._query_queue('get_user_waiting').splitlines()
 
         ## SGE clusters
         try:
@@ -366,7 +384,7 @@ class Environment(object):
                             self.user_waiting_jobs  += 1
             elif self.scheduler == "slurm":
                 for line in text:
-                    blocks = line.split()
+                    blocks = line.split(maxsplit=8)
                     if len(blocks) == 9:
                         if blocks[4] == 'PD':
                             self.user_waiting_cpus  += int(blocks[6])
@@ -379,16 +397,10 @@ class Environment(object):
 
     ######
     def assign_waiting_jobs(self, debug: int=0):
-        if not hasattr(self,"commands"): self.set_commands()
         self.jobs_assigned = []
         self.jobs_pending  = []
         ### Retrieve all waiting jobs
-        res = run_command(self.commands["get_user_waiting"])
-        if not res.ok: 
-            print(f"ENV.ASSIGN_WAITING_JOBS: failure retrieving waiting jobs")
-            print(f"ENV.ASSIGN_WAITING_JOBS: likely due to no jobs in queue")
-            text = []
-        else: text = res.stdout
+        text = self._query_queue('get_user_waiting')
 
         ### Save all their job_ids
         all_job_id = []   # This will store all job_ids that are going to be parsed now
@@ -464,7 +476,6 @@ class Environment(object):
 
     ######
     def get_user_running(self, method: str='direct', debug: int=0):
-        if not hasattr(self,"commands"): self.set_commands()
         self.user_running_cpus = 0
         self.user_running_jobs = 0
         if len(self.available_queues) == 0: 
@@ -480,9 +491,7 @@ class Environment(object):
 
         ## Method 2 - Directly
         elif method == 'direct':
-            res = run_command(self.commands["get_user_usage"])
-            if not res.ok: raise RuntimeError(f"ENV.CHECK_USER_RUNNING: {res.command} failed:\n{res.stderr}")
-            text = res.stdout.rstrip().splitlines()
+            text = self._query_queue('get_user_usage').splitlines()
 
             ## SGE clusters
             if self.scheduler == "sge":
@@ -580,13 +589,10 @@ class Environment(object):
 
     ######
     def check_submitted(self, job_name: str, debug: int=0):
-        if not hasattr(self,"commands"):   self.set_commands()
+        if not hasattr(self,"scheduler"): self.set_scheduler()
         if self.scheduler == "local": return False 
 
-        res = run_command(self.commands["check_job"])
-        #if not res.ok: raise RuntimeError(f"ENV.CHECK_SUBMITTED: {res.command} failed:\n{res.stderr}")
-
-        flat = res.stdout.replace("\n", "")
+        flat = self._query_queue('check_job').replace("\n", "")
         if self.scheduler == "sge": flat = flat.replace("<","").replace(">","").replace("/","").replace("JB_name","").split()
         if str(job_name) in flat: found = True
         else:                     found = False
@@ -1099,3 +1105,9 @@ def run_module_checks(module: str, commands: dict, timeout: int=10, debug: int=0
     if result.returncode < 0 or not checks or name is not None: checks['session'] = result
     if debug > 0 and 'session' in checks: print(f'CHECK_SOFTWARE: Shell inspection incomplete: {result.stderr or result.stdout}')
     return checks
+
+##################
+## Custom Error ##
+##################
+class QueueQueryError(RuntimeError):
+    """Indicates that the scheduler could not report the queue state."""

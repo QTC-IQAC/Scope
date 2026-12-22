@@ -956,7 +956,10 @@ class Job(object):
                     continue
 
             # 4.3) Processes the attempt and collects its follow-up messages.
-            message = comp.process(inp_path, environment, options, handle_errors=handle_errors, array_computations=array_computations, debug=comp_debug)
+            try:
+                message = comp.process(inp_path, environment, options, handle_errors=handle_errors, array_computations=array_computations, debug=comp_debug)
+            except QueueQueryError as exc:
+                message = f'{comp.out_path} --> Submission deferred because the queue could not be checked. {exc}\n'
             # Batch drivers print finite-difference follow-up with the final report.
             if comp_debug > 0 and message and not is_findiff: print(f'    {message.rstrip()}')
             report += message
