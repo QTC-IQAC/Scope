@@ -207,12 +207,7 @@ class QE_output(object):
                     found = True
                     self.last_complete_block = block_lines
                     self._complete_natoms = self._scf_natoms[idx]
-                    self.geometry_block = block_lines
-                    if self.comp_type == 'scf':
-                        # QE prints the sites and lattice in the header of each pw.x run.
-                        end = self.scf_blocks[idx][0]
-                        start, found_start = search_string('Program PWSCF', self.lines[:end], typ='last')
-                        self.geometry_block = self.lines[start:end] if found_start else self.lines[:end]
+                    self.geometry_block = self._get_geometry_block(idx)
  
                 # OLD WAY
 #                if 'scf' in self.comp_type:
@@ -256,6 +251,24 @@ class QE_output(object):
                 else:        self.opt_blocks.append([self.scf_blocks[idx][0], self.scf_blocks[idx+1][0]])
             self.opt_blocks.append([self.scf_blocks[-1][0],len(self.lines)]) 
         return self.opt_blocks
+
+    def _get_geometry_block(self, idx: int):
+        """Returns the lines containing the geometry and cell reports for a step."""
+        scf_start = self.scf_blocks[idx][0]
+        if self.comp_type == 'scf':
+            # QE prints the sites and lattice in the header of each pw.x run.
+            start, found = search_string('Program PWSCF', self.lines[:scf_start], typ='last')
+            return self.lines[start:scf_start] if found else self.lines[:scf_start]
+
+        # A fixed-cell optimization may print its lattice only in the startup header.
+        start = scf_start+1 if idx else 0
+        end   = self.opt_blocks[idx][1]
+        previous_scf_end = self.scf_blocks[idx-1][1] if idx else 0
+        banner, found = search_string('Program PWSCF', self.lines[previous_scf_end:scf_start], typ='last')
+        if found: start = previous_scf_end+banner
+        banner, found = search_string('Program PWSCF', self.lines[scf_start:end], typ='first')
+        if found: end = scf_start+banner
+        return self.lines[start:end]
     
     def get_lines_last_scf_block(self, debug: int=0):
         """Returns the final SCF cycle through its summary, or None without a cycle."""
@@ -343,21 +356,18 @@ class QE_output(object):
 ### CELL PARAMS ###
 ###################
     def get_all_cell_vectors(self, debug: int=0):
+        """Returns the cell vectors, celldm values and cell parameters for every step."""
         if not hasattr(self,"opt_blocks"): self.get_opt_blocks()
         self.all_cellvec = []
         self.all_celldim = []
         self.all_cellparam = []
         if len(self.opt_blocks) > 0: 
-            for idx, b in enumerate(self.opt_blocks):
-                #step_cell_vec  = parse_cell_vectors(self.lines[b[0]+1:b[1]+1])
-                step_cellvec, step_celldim, step_cellparam  = parse_cell_vectors(self.lines[b[0]+1:b[1]+1])
-                if step_cellvec is None:
-                    step_cellvec, step_cellparam = parse_cell_parameters(self.lines[b[0]+1:b[1]+1])
-                    step_celldim = None     ## I'm not sure I can get celldim from cellparameters
+            for idx, block in enumerate(self.opt_blocks):
+                step_cellvec, step_celldim, step_cellparam = parse_cell_from_step(self._get_geometry_block(idx), debug=debug)
                 self.all_cellvec.append(step_cellvec)
                 self.all_celldim.append(step_celldim)
                 self.all_cellparam.append(step_cellparam)
-                if step_cellvec is None and debug > 0: print("GET_ALL_CELL_PARAM: error parsing cell_parameters between lines", b)
+                if step_cellvec is None and debug > 0: print("GET_ALL_CELL_PARAM: error parsing cell_parameters between lines", block)
         else:
             if debug > 0: print("GET_ALL_CELL_PARAM: empty list of opt_blocks")
             self.all_cellvec = None
@@ -366,61 +376,21 @@ class QE_output(object):
         return self.all_cellvec, self.all_celldim, self.all_cellparam
 
     def get_last_cell_vectors(self, debug: int=0):
-        if hasattr(self,"all_cellvec"):
-            if len(self.all_cellvec) > 0:
-                for idx in range(len(self.all_cellvec)-1,-1,-1): 
-                    if self.all_cellvec[idx] is not None:
-                        self.last_cellvec = self.all_cellvec[idx]
-                        self.last_celldim = self.all_celldim[idx]
-                        self.last_cellparam = self.all_cellparam[idx]
-                        return self.last_cellvec, self.last_celldim, self.last_cellparam
-                self.last_cellvec = None
-                self.last_celldim = None
-                self.last_cellparam = None
-                return self.last_cellvec, self.last_celldim, self.last_cellparam
-            else:
-                if debug > 0: print("GET_LAST_CELL_VECTORS: No cellvectors in list")
-                self.last_cellvec = None
-                self.last_celldim = None
-                self.last_cellparam = None
-                return self.last_cellvec, self.last_celldim, self.last_cellparam
+        """Returns the most recently reported cell, or three None values if unavailable."""
+        if getattr(self,'all_cellvec',None) is not None:
+            cells = zip(reversed(self.all_cellvec), reversed(self.all_celldim), reversed(self.all_cellparam))
         else:
             if not hasattr(self,"opt_blocks"): self.get_opt_blocks()
-            if len(self.opt_blocks) == 0:
-                if debug > 0: print("GET_LAST_CELL_VECTORS: No opt_blocks in list")
-                self.last_cellvec = None
-                self.last_celldim = None
-                self.last_cellparam = None
-                return self.last_cellvec, self.last_celldim, self.last_cellparam
-            for idx in range(len(self.opt_blocks)-1,-1,-1):
-                init_line = self.opt_blocks[idx][0]+1
-                last_line = self.opt_blocks[idx][1]+1
-                tmp1, tmp2, tmp3 = parse_cell_vectors(self.lines[init_line:last_line])
-                if tmp1 is None:
-                    tmp1, tmp3 = parse_cell_parameters(self.lines[init_line:last_line])
-                    tmp2 = None # I'm not sure I can get celldim from cellparameters
-                if tmp1 is not None:
-                    self.last_cellvec = tmp1 
-                    self.last_celldim = tmp2 
-                    self.last_cellparam = tmp3 
-                    return self.last_cellvec, self.last_celldim, self.last_cellparam
-            if debug > 0: print("GET_LAST_CELL_VECTORS: all cell vectors are None")
-            self.last_cellvec = None
-            self.last_celldim = None
-            self.last_cellparam = None
-            return self.last_cellvec, self.last_celldim, self.last_cellparam
+            cells = (parse_cell_from_step(self._get_geometry_block(idx), debug=debug) for idx in reversed(range(len(self.opt_blocks))))
+        self.last_cellvec, self.last_celldim, self.last_cellparam = next((cell for cell in cells if cell[0] is not None), (None,None,None))
+        if self.last_cellvec is None and debug > 0: print("GET_LAST_CELL_VECTORS: No cell vectors found")
+        return self.last_cellvec, self.last_celldim, self.last_cellparam
 
     def get_cell_vectors_last_complete_block(self, debug: int=0):
+        """Returns the cell associated with the last complete geometry."""
         if not hasattr(self,"geometry_block"): self.get_last_complete_block()
         if self.geometry_block is None: return None, None, None
-        # The ionic cell card gives more digits than the crystal axes. Any accompanying
-        # celldm values for that cell are printed in the summary following the card.
-        card, found = search_string('CELL_PARAMETERS (angstrom)', self.geometry_block, typ='last')
-        lines = self.geometry_block[card:] if found else self.geometry_block
-        self.last_cellvec, self.last_celldim, self.last_cellparam = parse_cell_vectors(lines)
-        if found:
-            cell, params = parse_cell_parameters(lines)
-            if cell is not None: self.last_cellvec, self.last_cellparam = cell, params
+        self.last_cellvec, self.last_celldim, self.last_cellparam = parse_cell_from_step(self.geometry_block, debug=debug)
         if debug > 0 and self.last_cellvec is None: print("get_cell_vectors_last_complete_block: cell vector is None")
         return self.last_cellvec, self.last_celldim, self.last_cellparam
 

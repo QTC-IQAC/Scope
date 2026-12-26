@@ -363,3 +363,27 @@ def parse_cell_vectors(lines, debug: int=0):
     except (ValueError, IndexError): return None, None, None
     if cellvec.shape != (3,3) or alat <= 0 or not np.isfinite(cellvec).all() or np.linalg.det(cellvec) == 0: return None, None, None
     return cellvec, celldim, cellvec_2_cellparam(cellvec)
+
+def parse_cell_from_step(lines, debug: int=0):
+    """Returns a geometry's cell vectors in Å, celldm values if available, and cell lengths and angles.
+
+    Prefers the higher-precision Å cell card and falls back to crystal axes.
+    Returns three None values when neither representation is usable.
+    """
+    # The geometry reader uses the first ATOMIC_POSITIONS card in the step.
+    # Keep any lattice summary for those positions, stopping before a new geometry.
+    positions, found = search_string('ATOMIC_POSITIONS', lines, typ='first')
+    if found:
+        for idx in range(positions+1,len(lines)):
+            if lines[idx].lstrip().startswith(('CELL_PARAMETERS', 'ATOMIC_POSITIONS', 'Program PWSCF')):
+                lines = lines[:idx]
+                break
+
+    card, found = search_string('CELL_PARAMETERS (angstrom)', lines, typ='last')
+    if not found: return parse_cell_vectors(lines, debug=debug)
+
+    # A summary printed before the cell card can describe the previous lattice.
+    cell, params = parse_cell_parameters(lines[card:], debug=debug)
+    axes, celldim, axes_params = parse_cell_vectors(lines[card+1:], debug=debug)
+    if cell is not None: return cell, celldim, params
+    return axes, celldim, axes_params
