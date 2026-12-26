@@ -219,7 +219,11 @@ def print_findiff_summary(job: object, array_computations: list | None, active_c
 ######
 def print_findiff_capacity(environment: object, active_jobs: int, active_cores: int, deferred: int) -> None:
     """Reports queue usage against the task limits and work deferred by those limits."""
-    print(f'    Queue usage: {active_jobs}/{environment.max_jobs} job slots, {active_cores}/{environment.max_procs} cores.')
+    max_jobs  = getattr(environment,'max_jobs',None)
+    max_procs = getattr(environment,'max_procs',None)
+    jobs  = str(active_jobs) if max_jobs is None else f'{active_jobs}/{max_jobs}'
+    cores = str(active_cores) if max_procs is None else f'{active_cores}/{max_procs}'
+    print(f'    Queue usage: {jobs} job slots, {cores} cores.')
     print(f'    Each Computation requests {environment.requested_procs} cores.')
     if deferred: print(f'    Waiting for job or core capacity. Computations deferred: {deferred}.')
 
@@ -325,9 +329,12 @@ def submit_findiff_arrays(job: object, computations: list, environment: object, 
     procs = environment.requested_procs
     if procs < 1: return f'{job.path} --> A findiff array requires at least one core per Computation.\n'
     active_cores = sum(cores for cores,_,_ in active_jobs.values())
-    available_jobs = environment.max_jobs - len(active_jobs)
-    available_cores = environment.max_procs - active_cores
-    count = int(min(len(computations),available_jobs,available_cores//procs))
+    max_jobs  = getattr(environment,'max_jobs',None)
+    max_procs = getattr(environment,'max_procs',None)
+    count = len(computations)
+    if max_jobs is not None:  count = min(count,max_jobs-len(active_jobs))
+    if max_procs is not None: count = min(count,(max_procs-active_cores)//procs)
+    count = int(count)
     if debug > 0: print_findiff_capacity(environment, len(active_jobs), active_cores, len(computations)-max(count,0))
     if count <= 0: return ''
 

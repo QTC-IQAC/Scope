@@ -340,14 +340,15 @@ def check_qc_data(data: object, debug: int=0) -> None:
 def fill_environment_data(data: object, debug: int=0):
     """Adds missing environment resource defaults and returns the same object.
 
-    Expects settings validated by check_environment_data(). An omitted time limit
-    defaults to None, which uses the selected queue's maximum.
+    Expects settings validated by check_environment_data(). Omitted max_jobs
+    and max_procs leave their respective submission caps disabled. An omitted
+    time limit uses the selected queue's maximum.
     Unlimited queues use their configured default when available, otherwise 30 days.
     """
     ## Adds defaults to environment data
     if not hasattr(data,"requested_procs"):   data._add_attr("requested_procs",int(1)) 
-    if not hasattr(data,"max_jobs"):          data._add_attr("max_jobs",int(100)) 
-    if not hasattr(data,"max_procs"):         data._add_attr("max_procs",int(320)) 
+    if not hasattr(data,"max_jobs"):          data._add_attr("max_jobs",None)
+    if not hasattr(data,"max_procs"):         data._add_attr("max_procs",None)
     if not hasattr(data,"max_array_size"):    data._add_attr("max_array_size",100)
     if not hasattr(data,"method"):            data._add_attr("method","weighted") 
     if not hasattr(data,"time_limit"):        data._add_attr("time_limit",None)

@@ -1772,11 +1772,13 @@ class Computation(object):
         from scope.software.gaussian.g16_input           import gen_g16_subfile
 
         ## 0-Checks that Resources are available
-        if options.want_submit: sent_procs, sent_jobs = environment.get_user_requested(debug=debug)
-        else:                   sent_procs = 0; sent_jobs = 0
-        if sent_procs >= environment.max_procs or sent_jobs >= environment.max_jobs:
-            if debug > 0: print(f"    Over maximum jobs/cores reached")
-            return None
+        max_jobs  = getattr(environment,'max_jobs',None)
+        max_procs = getattr(environment,'max_procs',None)
+        if options.want_submit and (max_jobs is not None or max_procs is not None):
+            sent_procs, sent_jobs = environment.get_user_requested(debug=debug)
+            if (max_jobs is not None and sent_jobs >= max_jobs) or (max_procs is not None and sent_procs >= max_procs):
+                if debug > 0: print("    Maximum jobs or cores reached")
+                return None
 
         ## 1-Gets Resources
         if options.want_submit:
