@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.4
+
+This release updates `scope-qc` to 1.0.4. The compatible add-on versions are `scope-sco` 1.0.1 and `scope-azo` 1.0.1. [Changes since 1.0.3](https://github.com/QTC-IQAC/Scope/compare/3c530a927d78f81c9053d33f449bf793efd8e041...84c9fe27119af5ddadc09ee2923a76ffb7573bae)
+
+### Finite-difference Jobs
+
+- Displaced SCFs are submitted in job arrays on Slurm and SGE. `max_array_size` limits each array to 100 points by default, subject to the scheduler's limit. SCOPE tracks individual array elements and skips points already queued or running.
+- Finite-difference Jobs default to `save_wf='job'`. The reference SCF runs first and supplies the wavefunction to the displaced SCFs. SCOPE uses temporary (instead of persistent) States to write displaced inputs, reducing the size of saved Systems.
+- Completed Jobs automatically archive computation files in a `.tar.gz`, together with a JSON manifest. The archive includes the reference wavefunction when present. The System retains the vibrational modes and Job summary and releases the individual Computation objects. The runner can restore archived files for registration in a fresh System. `Job.compress()` and `Job.decompress()` are also available for other Job types.
+- A converged SCF that stops after printing a complete force table can still contribute to the Hessian. With automatic error handling enabled, an attempt with missing forces can be resubmitted under the same run number.
+
+### Quantum ESPRESSO
+
+- Output readers handle both normal and high verbosity (QE option). They read the total atomic-force table separately from force contributions and include the final reported accuracy in each SCF cycle when available. Cell readers prefer the higher-precision `CELL_PARAMETERS (angstrom)` card and fall back to `crystal axes`.
+- `qc_data` accepts `verbosity`, `ecutwfc` and `ecutrho`. Cutoffs are specified in Ry and use the larger of the requested value and the automatically determined minimum.
+- `scf_recovery` and `opt_recovery` select electronic and geometry recovery separately. QE SCFs can use `random_mixing`, `random_all` or `adaptive_mixing`. The revised `solver_and_mixing` strategy can extend a slowly converging SCF or try a different combination of solver and mixing settings. SCF recovery requests high verbosity for diagnostics.
+
+### Workflow execution and submission
+
+- The updated workflow runner is now the default `run_task()`. Finite-difference Jobs report aggregate progress and list unresolved recovery failures in the final report.
+- Omit `max_jobs` or `max_procs` to disable the corresponding SCOPE submission cap for either individual jobs or job arrays. Slurm queue queries are scoped to the current user, and an unavailable queue listing is reported as a submission issue.
+
 ## 1.0.3
 
 This release updates `scope-qc` to 1.0.3. The compatible add-on versions are `scope-sco` 1.0.1 and `scope-azo` 1.0.1. [Changes since 1.0.2](https://github.com/QTC-IQAC/Scope/compare/d6da32e27c02be1a88f57b515feca57b52dcb25e...415e610d109d79d60335a247fd434a6a96800db5)
